@@ -1,1 +1,41 @@
-# Promaga
+# Promaga · 项目与交付材料工作台
+
+把项目资料集中存一份，再用已有的 Word 或 Excel 母版生成独立交付文件。不用 Office、Docker 以外的框架、Node、外部数据库或云服务；应用由 Python 标准库和 SQLite 运行。Docker 和本机 Python 是两种任选其一的启动方式。
+
+## 启动
+
+```sh
+docker compose up -d --build
+```
+
+用浏览器打开 **http://127.0.0.1:8765**。Compose 默认只向本机发布端口；运行数据保存在命名卷 `promaga-data`。正常停止：`docker compose down`；不要加 `--volumes`（会删数据）。官方 Python 基础镜像已固定多架构摘要；首次构建需要能取得基础镜像，或先在联网机完成构建，用 `docker save promaga:local` / `docker load` 搬到离线机，再用 `docker compose up -d --no-build`。运行不需要联网。
+
+也可在 Linux、macOS 或 Windows 上使用 **Python 3.12+**，无需安装 PyPI 包：
+
+```sh
+python -m promaga
+```
+
+Windows 若用 Python 启动器：`py -3.12 -m promaga`。可指定 `--data ./work-data` 和 `--port 8766`。默认数据库为 `./data/promaga.sqlite3`。**目前是单机个人工作台，未提供账号和多人权限；不要把端口开放给局域网或公网。** 数据库没有额外加密，请按敏感项目资料管理目录及备份。
+
+## 用自己的模板
+
+1. 在「项目」新建项目，填写项目号、甲方、乙方、订单号、日期、金额等；录入设备和服务，按归属/分类上传材料（如合同、报价、图片或验收记录）。
+2. 在 Word 正文、表格、页眉或页脚，或在 Excel **单元格的文本**中给待填位置输入 `{{项目名称}}`、`{{甲方}}`、`{{手写备注}}`、`{{授权签名}}`。先存成 **.docx / .xlsx**；「模板」页可下载两份示例。一个标记不能跨 Word 段落或跨 Excel 单元格。
+3. 上传，核对识别到的字段和位置。为每个字段选 **项目字段 / 固定文字 / 手写留白 / 签名图**。可用自定义字段、设备或服务摘要、项数与合计；Excel 原有公式仍由电子表格软件计算。相同标签可在一份模板内出现多次，按同一个值填。
+4. 回项目的「成品」选择模板并生成。要盖入图片，就为对应字段明确选择 PNG，再确认本次使用已获授权；不选图可留空。Excel 每个签名标记须独占一个单元格，建议为图片预留单元格尺寸；Word 在标记处内联放图。PNG 是静态图片，不是数字证书、电子签章平台或法律签名验证。
+5. 成品按项目留档，保留文件字节、SHA-256 与模板映射版本。改项目、改映射或重新出件不覆盖旧成品；换母版文件时作为新模板上传。
+
+## 边界与本地备份
+
+- 材料、模板每份最大 **12 MiB**；签名图每张最大 **2 MiB**，一次最多 8 张，支持常见非交错 PNG。资料是下载附件，不在应用内打开执行。Office 母版拒绝宏、外部链接、OLE/ActiveX 和外部数据连接，不办脱网渲染工具无法可靠处理的活跃模板。
+- 原格式直出；未参与填充的 Office 包部件不会重新生成。既有版式、图表和公式用合成件验证；内容增长可能改变分页，复杂母版请用自己的 WPS / Microsoft Office 打开验收。本版不执行模板代码，不提供动态插行/分页、PDF 直出、审批流或多人协作。需要逐行绑定时可以使用 `equipment.1.name`、`service.2.spec` 等固定位置，也可直接填入全部设备/服务的摘要。无需以不实精度自动转换任何金额大写。
+- 本机备份：`python -m promaga --data ./data --backup ./promaga-backup.sqlite3`，不会覆盖已有备份。容器：`docker compose exec -T promaga python3 -m promaga --backup /data/promaga-backup.sqlite3`，再 `docker compose cp promaga:/data/promaga-backup.sqlite3 ./promaga-backup.sqlite3`。备份含附件与成品，像真实资料一样保管。恢复前先停服务，保留现库及关联文件，将备份放到干净的数据目录并命名 `promaga.sqlite3` 后启动。
+
+## 测试与选型
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+GitHub Actions 在 Linux、Windows、macOS 运行合成回归，另构建本地 Docker、启动并核对容器重建后数据保留。所有样例由源码合成，私有资料不入仓库。读 [选型与兼容性说明](docs/architecture.md)。

@@ -1,0 +1,7 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Promaga 项目资料台</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body><a class="skip" href="#main">跳至主要内容</a><header class="mast"><div class="brand"><span class="logo" aria-hidden="true">P</span><div><b>Promaga</b><span>项目资料台</span></div></div><span class="badge"><span aria-hidden="true">●</span> 本机离线工作区</span></header>
+<div class="layout"><aside aria-label="项目列表"><div class="aside-head"><h2>我的项目</h2><button id="new-project" class="small" type="button">＋ 新建</button></div><label for="filter" class="sr">搜索项目</label><input id="filter" type="search" placeholder="搜索名称或编号"><nav id="projects" aria-label="项目"></nav></aside>
+<main id="main" tabindex="-1"><div id="flash" role="status" aria-live="polite" hidden></div><div id="view" aria-busy="true"><p>正在读取项目…</p></div></main></div>
+<dialog id="edit-dialog" aria-labelledby="dialog-title"><form id="dialog-form"><div class="dialog-head"><h2 id="dialog-title"></h2><button id="dialog-close" type="button" aria-label="关闭弹窗">×</button></div><div id="dialog-fields"></div><p id="dialog-error" role="alert" hidden></p><div class="dialog-footer"><button type="button" id="dialog-cancel">取消</button><button type="submit" id="dialog-save" class="primary">保存</button></div></form></dialog>
+</body></html>

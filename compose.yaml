@@ -1,0 +1,18 @@
+services:
+  promaga:
+    image: promaga:local
+    build: .
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=64m
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - promaga-data:/data
+volumes:
+  promaga-data:

@@ -1,12 +1,16 @@
 'use strict';
 
 const $=id=>document.getElementById(id);
-const s={projects:[],templates:[],detail:null,templateId:'',tab:'project',seq:0};
+const s={templates:[],detail:null,templateId:'',tab:'project',seq:0};
+const PAGE_SIZE=20;
+let activeCollection=null;
+let detailRequest;
+const scopedFilters=new Map();
 const baseFields=[['name','项目名称'],['code','项目编号'],['status','状态'],['party_a','甲方'],['party_b','乙方'],['customer','客户 / 联系单位'],['order_no','订单号'],['date','项目日期'],['amount','项目金额'],['notes','备注']];
 const statusLabels={planning:'筹备中',active:'进行中',done:'已完成',on_hold:'暂停'};
 const parties={party_a:'甲方',party_b:'乙方',internal:'内部'};
 const itemType={equipment:'设备',service:'服务'};
-const tabLabels={project:'基础信息',items:'设备与服务',materials:'项目材料',templates:'模板与绑定',outputs:'直出与归档'};
+const tabLabels={project:'基础信息',items:'设备与服务',tasks:'待办',materials:'项目材料',templates:'模板与绑定',outputs:'直出与归档'};
 function el(tag, attrs={}, ...children){
   const node=document.createElement(tag);
   for(const [key,value] of Object.entries(attrs)){
@@ -33,7 +37,10 @@ function select(name,options,value){
  if(value!==undefined)node.value=value;
  return node;
 }
-const field=(label,control,extra='',wide=false)=>el('label',{cls:'field'+(wide?' wide':'')},el('span',{},label),control,extra&&el('small',{},extra));
+const field=(label,control,extra='',wide=false)=>{
+ if(!control.hasAttribute('aria-label')&&!control.hasAttribute('aria-labelledby'))control.setAttribute('aria-label',label);
+ return el('label',{cls:'field'+(wide?' wide':'')},el('span',{},label),control,extra&&el('small',{},extra));
+};
 const input=(name,value='',attrs={})=>el('input',{name,value,maxlength:160,...attrs});
 const area=(name,value='')=>el('textarea',{name,maxlength:2000},value);
 const kindTitle=k=>k==='docx'?'Word · DOCX':'Excel · XLSX';
@@ -41,8 +48,8 @@ const idPath=id=>encodeURIComponent(id);
 function flash(message,error=false){
  const out=$('flash');out.hidden=!message;out.className=error?'error':'';out.textContent=message||'';
 }
-async function api(path,data,method='POST'){
- const response=await fetch(path,data===undefined?{}:{method,headers:{'Content-Type':'application/json','X-Promaga':'1'},body:JSON.stringify(data)});
+async function api(path,data,method='POST',signal){
+ const response=await fetch(path,data===undefined?{signal}:{signal,method,headers:{'Content-Type':'application/json','X-Promaga':'1'},body:JSON.stringify(data)});
  const json=await response.json().catch(()=>null);
  if(!response.ok||!json)throw Error(json?.error||'读取失败，请确认本机服务正在运行。');
  return json;
@@ -53,30 +60,116 @@ async function busy(button, job){
 }
 function resetFocus(){document.querySelector('[role=tab][aria-selected=true]')?.focus();}
 function dateLabel(value){const date=new Date(value);return value&&Number.isFinite(date.getTime())?date.toLocaleString('zh-CN'):value||'—';}
-function displayList(){
- const q=$('filter').value.trim().toLowerCase();
- const list=s.projects.filter(x=>[x.name,x.code].some(v=>String(v||'').toLowerCase().includes(q)));
- $('projects').replaceChildren(...(list.length?list.map(p=>el('button',{
-   type:'button','aria-current':String(p.id===s.detail?.id),on:{click:()=>loadProject(p.id)}
-  },el('span',{cls:'project-name'},p.name),el('small',{},[p.code,statusLabels[p.status]].filter(Boolean).join(' · '))))
- :[empty(q?'没有匹配的项目':'这里还没有项目')]));
+function browserDate(d=new Date()){
+ const part=n=>String(n).padStart(2,'0');
+ return [d.getFullYear(),part(d.getMonth()+1),part(d.getDate())].join('-');
 }
+function updateProjectHighlight(){
+ for(const node of $('projects').querySelectorAll('button[data-project]'))
+  node.setAttribute('aria-current',String(node.dataset.project===s.detail?.id));
+}
+function mountCollection({list,pager,key,endpoint,controls,draw,emptyText,options={},extra=()=>({})}){
+ const status=el('p',{cls:'collection-status',role:'status',tabindex:-1});
+ const previous=b('上一页',()=>request(options.page-1,true),'small');
+ const next=b('下一页',()=>request(options.page+1,true),'small');
+ const retry=b('重试',()=>request(options.page||1,false),'small');
+ previous.disabled=next.disabled=true;retry.hidden=true;pager.append(status,previous,next,retry);
+ let timer=0, controller, generation=0;
+ const allowed=()=>list.isConnected;
+ function cancel(){
+  clearTimeout(timer);timer=0;controller?.abort();generation++;
+ }
+ function loading(){
+  list.setAttribute('aria-busy','true');
+  previous.disabled=next.disabled=true;retry.hidden=true;
+  status.textContent='正在读取…';
+ }
+ async function request(page=options.page||1,focus=false){
+  if(!allowed())return;
+  cancel();const stamp=generation;
+  const abort=new AbortController();controller=abort;
+  loading();
+  options.page=page;
+  const params=new URLSearchParams({page:String(page),page_size:String(PAGE_SIZE),...extra()});
+  for(const [name,control] of Object.entries(controls)){
+   options[name]=control.value.trim();
+   if(options[name])params.set(name,options[name]);
+  }
+  try{
+   const data=await api(endpoint+'?'+params,undefined,'GET',abort.signal);
+   if(!allowed()||stamp!==generation)return;
+   const rows=data[key],total=data.total,size=data.page_size;
+   if(!Array.isArray(rows)||!Number.isSafeInteger(total)||total<0||!Number.isSafeInteger(size)||size<1||
+      !Number.isSafeInteger(data.page)||data.page<1)
+    throw Error('列表响应无效，请重试。');
+   const last=Math.max(1,Math.ceil(total/size));
+   if(page>last)return request(last,focus);
+   options.page=data.page;
+   list.replaceChildren(...(rows.length?rows.map(draw):[empty(emptyText(options))]));
+   status.textContent=total?'第 '+options.page+' / '+last+' 页 · 共 '+total+' 条':'共 0 条';
+   previous.disabled=options.page<=1;next.disabled=options.page>=last;
+   if(focus)status.focus({preventScroll:true});
+  }catch(error){
+   if(!allowed()||stamp!==generation||error.name==='AbortError')return;
+   list.replaceChildren(empty('未能读取列表。'));
+   status.textContent=error.message;retry.hidden=false;
+  }finally{
+   if(allowed()&&stamp===generation)list.setAttribute('aria-busy','false');
+  }
+ }
+ for(const [name,control] of Object.entries(controls)){
+  if(options[name]!==undefined)control.value=options[name];
+  if(control.type==='search')control.addEventListener('input',()=>{
+   options[name]=control.value.trim();
+   options.page=1;
+   cancel();list.replaceChildren();loading();
+   timer=setTimeout(()=>request(1),200);
+  });
+  else control.addEventListener('change',()=>{list.replaceChildren();request(1);});
+ }
+ return {reload:request,cancel};
+}
+function projectRow(p){
+ return el('button',{type:'button','data-project':p.id,'aria-current':String(p.id===s.detail?.id),on:{click:()=>loadProject(p.id)}},
+    el('span',{cls:'project-name'},p.name),el('small',{},[p.code,statusLabels[p.status]].filter(Boolean).join(' · ')));
+}
+const sidebarOptions={page:1};
+const projectList=mountCollection({list:$('projects'),pager:$('projects-page'),key:'projects',endpoint:'/api/projects',
+ controls:{q:$('filter'),status:$('project-status')},options:sidebarOptions,
+ emptyText:f=>f.q||f.status?'没有符合条件的项目。':'这里还没有项目。',
+ draw:projectRow
+});
 async function loadProject(id,keepTab=false){
  const seq=++s.seq;$('view').setAttribute('aria-busy','true');flash('');
+ detailRequest?.abort();
+ const request=new AbortController();detailRequest=request;
  try{
-  const {project}=await api('/api/projects/'+idPath(id));if(seq!==s.seq)return;
-  s.detail=project;if(!keepTab)s.tab='project';displayList();render();
- }catch(e){if(seq===s.seq)flash(e.message,true);}
- finally{if(seq===s.seq)$('view').setAttribute('aria-busy','false');}
+  const {project}=await api('/api/projects/'+idPath(id),undefined,'GET',request.signal);if(seq!==s.seq)return;
+  s.detail=project;if(!keepTab)s.tab='project';updateProjectHighlight();render();
+ }catch(e){if(seq===s.seq&&e.name!=='AbortError')flash(e.message,true);}
+ finally{if(seq===s.seq){$('view').setAttribute('aria-busy','false');detailRequest=undefined;}}
 }
 async function refreshList(){
- const {projects}=await api('/api/projects');s.projects=projects;displayList();
+ await projectList.reload();
+}
+function projectCollection(p,key,controls,draw,emptyText,extra){
+ const name=p.id+'/'+key;
+ const options=scopedFilters.get(name)||{page:1};
+ scopedFilters.delete(name);scopedFilters.set(name,options);
+ if(scopedFilters.size>36)scopedFilters.delete(scopedFilters.keys().next().value);
+ const list=el('div',{cls:'stack'}),pager=el('div',{cls:'collection-page'});
+ const controller=mountCollection({list,pager,key,endpoint:'/api/projects/'+idPath(p.id)+'/'+key,
+   options,controls,draw,emptyText,extra});
+ activeCollection=controller;
+ queueMicrotask(()=>controller.reload());
+ return {list,pager,reload:controller.reload};
 }
 async function refreshTemplates(){
  const {templates}=await api('/api/templates');s.templates=templates;
  if(!templates.some(t=>t.id===s.templateId))s.templateId=templates[0]?.id||'';
 }
 function render(){
+ activeCollection?.cancel();activeCollection=null;
  const view=$('view');view.setAttribute('aria-busy','false');
  if(!s.detail){view.replaceChildren(el('section',{cls:'hero empty-stage'},
   el('p',{cls:'kicker'},'本地项目管理'),el('h1',{},'项目资料与模板直出'),
@@ -96,7 +189,7 @@ function render(){
    el('div',{cls:'actions'},tag(statusLabels[p.status]||p.status),p.code&&el('span',{cls:'muted'},p.code)), 
    p.party_a||p.party_b?note([p.party_a&&'甲方：'+p.party_a,p.party_b&&'乙方：'+p.party_b].filter(Boolean).join('　')):null),
   bar,el('div',{role:'tabpanel',id:'work-panel','aria-labelledby':'tab-'+s.tab,tabindex:0},
-   ({project:showProject,items:showItems,materials:showMaterials,templates:showTemplates,outputs:showOutputs})[s.tab](p)));
+   ({project:showProject,items:showItems,tasks:showTasks,materials:showMaterials,templates:showTemplates,outputs:showOutputs})[s.tab](p)));
 }
 let dialogOwner=null;
 const dlg=$('edit-dialog');
@@ -190,23 +283,74 @@ async function encode(file){
  });
 }
 function showMaterials(p){
- const materials=p.materials||[];
- return section(el('div',{cls:'toolbar'},el('h2',{},'项目材料'),b('↑ 上传材料',()=>openMaterial(p),'primary')),
- note('可按合同、清单、验收、图纸等类型归类。上传只归档，不在此处执行或预览文件。'),
- materials.length?el('div',{cls:'stack'},materials.map(m=>el('article',{cls:'record row-head'},el('div',{},el('strong',{},m.name),
- note([parties[m.party],m.category].filter(Boolean).join(' · '))),el('div',{cls:'actions'},
- link('下载','/api/materials/'+idPath(m.id)+'/download'),b('移除',e=>busy(e.currentTarget,async()=>{
-  if(!window.confirm('移除此项目材料？'))return;
-  await api('/api/materials/'+idPath(m.id)+'/remove',{});await loadProject(p.id,true);flash('材料已移除。');
- }),'small danger'))))):empty('暂无项目材料。'));
+ const q=input('material-search','',{type:'search',maxlength:120,placeholder:'文件名或分类'});
+ const party=select('material-party',[['','全部归属'],...Object.entries(parties)]);
+ const files=projectCollection(p,'materials',{q,party},m=>el('article',{cls:'record row-head'},
+  el('div',{},el('strong',{},m.name),note([parties[m.party],m.category].filter(Boolean).join(' · '))),
+  el('div',{cls:'actions'},link('下载','/api/materials/'+idPath(m.id)+'/download'),b('移除',e=>busy(e.currentTarget,async()=>{
+   if(!window.confirm('移除此项目材料？'))return;
+   await api('/api/materials/'+idPath(m.id)+'/remove',{});await files.reload();flash('材料已移除。');
+  }),'small danger'))),f=>f.q||f.party?'没有符合条件的材料。':'暂无项目材料。');
+ return section(el('div',{cls:'toolbar'},el('h2',{},'项目材料'),b('↑ 上传材料',()=>openMaterial(p,files.reload),'primary')),
+  note('可按合同、清单、验收、图纸等类型归类。上传只归档，不在此处执行或预览文件。'),
+  el('div',{cls:'collection-filters'},field('搜索材料',q),field('材料归属',party)),files.list,files.pager);
 }
-function openMaterial(p){
+function openMaterial(p,reload){
  openDialog('上传项目材料',el('div',{cls:'grid'},
   field('材料文件（必填）',input('file','',{type:'file',required:true}),'每份最多 12 MiB。',true),
-  field('材料类别',input('category','',{placeholder:'例如 合同或交付清单'})),field('归属',select('party',Object.entries(parties),'internal'))),
+  field('材料类别',input('category','',{placeholder:'例如 合同或交付清单',required:true})),field('归属',select('party',Object.entries(parties),'internal'))),
   async data=>{const file=picked(data,'file',12);
    await api('/api/projects/'+idPath(p.id)+'/materials',{name:file.name,category:data.get('category'),party:data.get('party'),data:await encode(file)});
-   await loadProject(p.id,true);return '材料已保存。';},'上传');
+   await reload(1);return '材料已保存。';},'上传');
+}
+function taskPath(p,task){
+ return '/api/projects/'+idPath(p.id)+'/tasks'+(task?'/'+idPath(task.id):'');
+}
+function saveTask(p,task,values){
+ return api(taskPath(p,task),{...values,...(task?{expected_revision:task.revision}:{})},task?'PUT':'POST');
+}
+function taskInput(task){
+ return {title:task.title,party:task.party,due_date:task.due_date,notes:task.notes,done:task.done};
+}
+function openTask(p,task,reload){
+ const d=task||{title:'',party:'internal',due_date:'',notes:'',done:false};
+ openDialog(task?'编辑待办':'新建待办',el('div',{cls:'grid'},
+  field('待办标题（必填）',input('title',d.title,{required:true}),'',true),
+  field('办理方',select('party',Object.entries(parties),d.party)),
+  field('截止日期',input('due_date',d.due_date,{type:'date'}),'可不填。'),
+  field('待办备注',area('notes',d.notes),'',true),
+  el('label',{cls:'actions wide'},input('done','yes',{type:'checkbox',checked:d.done}),' 标为已完成')),
+  async data=>{
+   await saveTask(p,task,{title:String(data.get('title')).trim(),party:data.get('party'),
+    due_date:data.get('due_date'),notes:data.get('notes'),done:data.get('done')==='yes'});
+   await reload(task?undefined:1);
+   return task?'待办已更新。':'待办已创建。';
+  });
+}
+function showTasks(p){
+ const q=input('task-search','',{type:'search',maxlength:120,placeholder:'待办标题或备注'});
+ const state=select('task-state',[['all','全部待办'],['open','未完成'],['done','已完成'],['overdue','已逾期'],['week','未来 7 天']]);
+ const tasks=projectCollection(p,'tasks',{q,state},task=>{
+  const due=task.due_date;
+  const late=!task.done&&due&&due<browserDate();
+  return el('article',{cls:'record task-record'},
+   el('div',{cls:'row-head'},el('div',{},el('strong',{},task.title),' ',
+    el('span',{cls:'tag'+(late?' task-late':'')},task.done?'已完成':late?'已逾期':'待完成')),
+    el('div',{cls:'actions'},
+     b(task.done?'重新打开':'标为完成',e=>busy(e.currentTarget,async()=>{
+      await saveTask(p,task,{...taskInput(task),done:!task.done});await tasks.reload();flash(task.done?'待办已重新打开。':'待办已完成。');
+     }),'small'),
+     b('编辑',()=>openTask(p,task,tasks.reload),'small'),
+     b('移除',e=>busy(e.currentTarget,async()=>{
+      if(!window.confirm('移除此待办？'))return;
+      await api(taskPath(p,task)+'/remove',{expected_revision:task.revision});await tasks.reload();flash('待办已移除。');
+     }),'small danger'))),
+   note([parties[task.party]||task.party,due?'截止 '+due:'无截止日期'].join(' · ')),
+   task.notes?el('p',{cls:'task-notes'},task.notes):null);
+ },f=>f.q||f.state&&f.state!=='all'?'没有符合条件的待办。':'暂无待办。',()=>({today:browserDate()}));
+ return section(el('div',{cls:'toolbar'},el('h2',{},'项目待办'),b('＋ 新建待办',()=>openTask(p,null,tasks.reload),'primary')),
+  note('例如收取甲方资料、跟进设备到货或准备验收。逾期与未来 7 天按浏览器的本地日期，以未完成项计算；未来 7 天含今天。'),
+  el('div',{cls:'collection-filters'},field('搜索待办',q),field('待办状态',state)),tasks.list,tasks.pager);
 }
 function templateSelect(title,onChange){
  const options=s.templates.map(t=>[t.id,t.name+' · '+kindTitle(t.kind)]);
@@ -231,7 +375,7 @@ const extraSources={
 };
 function allSources(p,t){
  const opts=new Map([...baseFields, ...Object.entries(extraSources)]);
- for(const project of [...s.projects,p])for(const k of Object.keys(project.fields||{}))opts.set('fields.'+k,'自定义 · '+k);
+ for(const k of Object.keys(p.fields||{}))opts.set('fields.'+k,'自定义 · '+k);
  for(const [prefix,label,items] of [
   ['equipment','设备',(p.items||[]).filter(x=>x.type==='equipment')],
   ['service','服务',(p.items||[]).filter(x=>x.type==='service')],['items','明细',p.items||[]]
@@ -272,7 +416,7 @@ function showTemplates(p){
  }
  const submit=el('button',{type:'submit',cls:'primary'},'保存绑定');bindingForm.append(el('div',{cls:'actions'},submit));
  bindingForm.onsubmit=e=>{e.preventDefault();void busy(submit,async()=>{
-  await api('/api/templates/'+idPath(t.id)+'/bindings',{bindings:Object.fromEntries(lines.map(([k,read])=>[k,read()]))},'PUT');
+  await api('/api/templates/'+idPath(t.id)+'/bindings',{expected_revision:t.revision,bindings:Object.fromEntries(lines.map(([k,read])=>[k,read()]))},'PUT');
   await refreshTemplates();render();flash('模板绑定已保存。');
  });};
  return [intro,section(el('div',{cls:'toolbar'},el('h2',{},'标记与绑定'),tag(t.markers.length+' 个标记')),
@@ -280,7 +424,7 @@ function showTemplates(p){
 }
 function showOutputs(p){
  const t=s.templates.find(x=>x.id===s.templateId);
- const out=p.outputs||[];
+
  const compose=section(el('div',{cls:'toolbar'},el('h2',{},'从项目直出')),
  note('每次生成保存一份独立文件。以后修改项目信息、模板或绑定，不会改变已归档的成品。'));
  if(!t)compose.append(empty('请先在模板与绑定页上传模板。'),b('前往模板与绑定',()=>{s.tab='templates';render();resetFocus();}));
@@ -309,24 +453,30 @@ function showOutputs(p){
     if(entries.length&&!agree)throw Error('请确认你有权使用选中的签名图片。');
     const signatures=Object.fromEntries(await Promise.all(entries.map(async ([k,img])=>[k,{name:img.name,data:await encode(img)}])));
     const {output}=await api('/api/projects/'+idPath(p.id)+'/generate',{template_id:t.id,signatures,signature_confirmed:agree});
-    await loadProject(p.id,true);flash('文件已生成并归档：'+output.name);
+    for(const [,name] of controls)gen.elements.namedItem(name).value='';
+    const consent=gen.elements.namedItem('signature_confirmed');if(consent)consent.checked=false;
+    await history.reload(1);flash('文件已生成并归档：'+output.name);
     document.getElementById('download-'+output.id)?.focus();
    });};
   }
   compose.append(gen);
  }
- const archive=section(el('div',{cls:'toolbar'},el('h2',{},'生成记录'),tag(out.length+' 份')));
- if(!out.length)archive.append(empty('暂无成品文件。'));
- else archive.append(el('div',{cls:'stack'},out.map(o=>el('article',{cls:'record row-head'},
+ const q=input('output-search','',{type:'search',maxlength:120,placeholder:'文件名或模板名'});
+ const kind=select('output-kind',[['','全部格式'],['docx','Word · DOCX'],['xlsx','Excel · XLSX']]);
+ const history=projectCollection(p,'outputs',{q,kind},o=>el('article',{cls:'record row-head'},
   el('div',{},el('strong',{},o.name),note([o.template_name,o.template_revision&&'模板版本 '+o.template_revision,dateLabel(o.created_at)].filter(Boolean).join(' · ')),
    o.sha256?el('details',{},el('summary',{},'校验摘要'),el('code',{},o.sha256)):null),
   el('div',{cls:'actions'},el('a',{cls:'button',id:'download-'+o.id,href:'/api/outputs/'+idPath(o.id)+'/download'},'下载成品'),
-    link('生成凭据','/api/outputs/'+idPath(o.id)+'/receipt'))))));
+    link('生成凭据','/api/outputs/'+idPath(o.id)+'/receipt'))),f=>f.q||f.kind?'没有符合条件的成品。':'暂无成品文件。');
+ const archive=section(el('div',{cls:'toolbar'},el('h2',{},'生成记录')),
+  el('div',{cls:'collection-filters'},field('搜索成品',q),field('成品格式',kind)),history.list,history.pager);
  return [compose,archive];
 }
 $('new-project').onclick=()=>openProject();
-$('filter').oninput=displayList;
 (async()=>{
- try{await Promise.all([refreshList(),refreshTemplates()]);if(s.projects.length)await loadProject(s.projects[0].id);else render();}
- catch(e){render();flash(e.message,true);}
+ try{
+  await Promise.all([refreshList(),refreshTemplates()]);
+  const first=$('projects').querySelector('[data-project]')?.dataset.project;
+  if(first&&!s.detail)await loadProject(first);else if(!s.detail)render();
+ }catch(e){if(!s.detail)render();flash(e.message,true);}
 })();

@@ -186,8 +186,10 @@ def resolve_field(project, source, for_excel=True):
 
 @contextmanager
 def connect(path):
+    from .listing import fold
     db = sqlite3.connect(path, timeout=8.0)
     db.row_factory = sqlite3.Row
+    db.create_function("promaga_fold", 1, fold, deterministic=True)
     db.execute("PRAGMA foreign_keys=ON")
     try:
         yield db
@@ -201,12 +203,21 @@ def connect(path):
 def initialize(path: Path):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.touch(mode=0o600, exist_ok=True)
+    from . import listing, tasks
     with connect(path) as db:
-        if db.execute("PRAGMA user_version").fetchone()[0] > 1:
-            raise RuntimeError("此数据库来自更高版本的 Promaga。")
         db.execute("PRAGMA journal_mode=WAL")
-        db.executescript(SCHEMA)
-        db.execute("PRAGMA user_version=1")
+        db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version > 2:
+            raise RuntimeError("此数据库来自更高版本的 Promaga。")
+        if version < 2:
+            # executescript() commits a pending transaction before executing;
+            # keep schema, backfill, and version change in the same transaction.
+            for statement in (SCHEMA + listing.SCHEMA + tasks.SCHEMA).split(";"):
+                if statement.strip():
+                    db.execute(statement)
+            listing.backfill(db)
+            db.execute("PRAGMA user_version=2")
 
 def project_view(row):
     out = json.loads(row["data"])

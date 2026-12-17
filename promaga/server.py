@@ -11,10 +11,10 @@ from pathlib import Path
 import re
 import sqlite3
 from threading import BoundedSemaphore
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from . import catalog as c
-from . import formats, office_word, office_excel
+from . import formats, listing, office_word, office_excel, tasks
 from .samples import make_sample
 
 STATIC = {
@@ -64,11 +64,13 @@ def process_office(call):
         OFFICE_SLOT.release()
 
 def project_detail(db, project_id):
+    if not db.in_transaction:
+        db.execute("BEGIN")
     project = c.project_view(one(db, "SELECT * FROM projects WHERE id=?", (project_id,), "找不到项目。"))
-    project["materials"] = [c.material_view(r) for r in db.execute(
-        "SELECT id,name,category,party,size,created_at FROM materials WHERE project_id=? ORDER BY created_at DESC,id DESC", (project_id,))]
-    project["outputs"] = [c.output_view(r) for r in db.execute(
-        f"SELECT {OUTPUT_FIELDS} FROM outputs WHERE project_id=? ORDER BY created_at DESC,id DESC", (project_id,))]
+    materials = listing.materials(db,project_id,{})
+    outputs = listing.outputs(db,project_id,{})
+    project["materials"], project["material_count"] = materials["materials"], materials["total"]
+    project["outputs"], project["output_count"] = outputs["outputs"], outputs["total"]
     return project
 
 def bindings_for(payload, markers):
@@ -170,7 +172,8 @@ class Service:
     def __init__(self, database):
         self.database = database
 
-    def request(self, method, route, payload):
+    def request(self, method, route, payload, query=None):
+        query = query or {}
         parts = route.strip("/").split("/")
         if parts == ["healthz"] and method == "GET":
             return {"ok":True}
@@ -199,14 +202,13 @@ class Service:
         with c.connect(self.database) as db:
             if tail == ["projects"]:
                 if method == "GET":
-                    rows = db.execute("SELECT * FROM projects ORDER BY updated_at DESC,id DESC")
-                    # The home page does not need full field and item records.
-                    return {"projects":[{k:v for k,v in c.project_view(r).items() if k not in ("fields","items","notes")} for r in rows]}
+                    return listing.projects(db,query)
                 if method == "POST":
                     project = c.project_from_input(payload)
                     pid,t = c.new_id(),c.now()
                     db.execute("INSERT INTO projects(id,code,data,created_at,updated_at) VALUES(?,?,?,?,?)",
                                (pid,project["code"],c.dump(project),t,t))
+                    listing.update_project(db,pid,project,t,t)
                     return {"project":project_detail(db,pid)}
             if tail[:1] == ["projects"] and len(tail) >= 2:
                 pid = id_value(tail[1])
@@ -214,11 +216,18 @@ class Service:
                     return {"project":project_detail(db,pid)}
                 if len(tail) == 2 and method == "PUT":
                     project = c.project_from_input(payload)
-                    result = db.execute("UPDATE projects SET code=?,data=?,updated_at=? WHERE id=?",
-                                        (project["code"],c.dump(project),c.now(),pid))
-                    if result.rowcount != 1:
+                    updated = c.now()
+                    row = db.execute("UPDATE projects SET code=?,data=?,updated_at=? WHERE id=? RETURNING created_at",
+                                     (project["code"],c.dump(project),updated,pid)).fetchone()
+                    if row is None:
                         raise APIError(404,"找不到项目。")
+                    listing.update_project(db,pid,project,row["created_at"],updated)
                     return {"project":project_detail(db,pid)}
+                if tail[2:] in (["materials"], ["outputs"]) and method == "GET":
+                    one(db, "SELECT id FROM projects WHERE id=?", (pid,), "找不到项目。")
+                    return (listing.materials if tail[2] == "materials" else listing.outputs)(db,pid,query)
+                if tail[2:3] == ["tasks"]:
+                    return tasks.route(db,method,pid,tail[3:],payload,query)
                 if tail[2:] == ["materials"] and method == "POST":
                     one(db, "SELECT id FROM projects WHERE id=?", (pid,), "找不到项目。")
                     name = c.filename(payload.get("name"))
@@ -229,7 +238,8 @@ class Service:
                     raw = c.decode(payload.get("data"), c.MAX_UPLOAD)
                     mid,t = c.new_id(),c.now()
                     db.execute("INSERT INTO materials VALUES(?,?,?,?,?,?,?,?)",(mid,pid,name,category,party,len(raw),raw,t))
-                    return {"material":c.material_view(db.execute("SELECT * FROM materials WHERE id=?",(mid,)).fetchone())}
+                    return {"material":c.material_view(db.execute(
+                        f"SELECT {listing.MATERIAL_COLUMNS} FROM materials WHERE id=?",(mid,)).fetchone())}
             if tail[:1] == ["materials"] and len(tail) == 3:
                 mid = id_value(tail[1])
                 if method=="POST" and tail[2]=="remove":
@@ -332,9 +342,15 @@ class Handler(BaseHTTPRequestHandler):
                 name,mime=STATIC[route]
                 result=Data((self.server.static/name).read_bytes(),mime)
             else:
-                result=self.server.service.request(method,route,self.json_body() if method!="GET" else {})
+                if len(url.query) > 4096:
+                    raise APIError(400, "查询参数过长。")
+                parsed = parse_qs(url.query, keep_blank_values=True, max_num_fields=12, errors="strict")
+                if any(len(values) != 1 for values in parsed.values()):
+                    raise APIError(400,"同一查询条件不可重复。")
+                query = {key:values[0] for key,values in parsed.items()}
+                result=self.server.service.request(method,route,self.json_body() if method!="GET" else {},query)
             self.deliver(200,result)
-        except APIError as exc:
+        except (APIError,tasks.TaskError) as exc:
             self.deliver(exc.status,{"error":str(exc)})
         except ValueError as exc:
             self.deliver(400,{"error":str(exc)})

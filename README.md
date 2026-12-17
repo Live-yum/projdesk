@@ -37,7 +37,7 @@ Windows 若用 Python 启动器：`py -3.12 -m promaga`。可指定 `--data ./wo
 ## 边界与本地备份
 
 - 材料、模板每份最大 **12 MiB**；签名图每张最大 **2 MiB**，一次最多 8 张，支持常见非交错 PNG。资料是下载附件，不在应用内打开执行。Office 母版拒绝宏、外部链接、OLE/ActiveX 和外部数据连接，不办脱网渲染工具无法可靠处理的活跃模板。
-- 原格式直出；未参与填充的 Office 包部件不会重新生成。既有版式、图表和公式用合成件验证；内容增长可能改变分页，复杂母版请用自己的 WPS / Microsoft Office 打开验收。本版不执行模板代码，不提供动态插行/分页、PDF 直出、审批流或多人协作。需要逐行绑定时可以使用 `equipment.1.name`、`service.2.spec` 等固定位置，也可直接填入全部设备/服务的摘要。无需以不实精度自动转换任何金额大写。
+- 原格式直出；未参与填充的 Office 包部件不会重新生成。既有版式、图表和公式用合成件验证；内容增长可能改变分页，复杂母版请用自己的 WPS / Microsoft Office 打开验收。本版不执行模板代码，不提供动态插行/分页、PDF 直出、审批流或多人协作。需要逐行绑定时，在「读取项目字段」下选择设备、服务或全部明细，填写 1–200 的条目序号，再选名称、规格、数量等字段。已有 `equipment.1.name`、`service.2.spec` 等绑定无需重设；超出某项目现有明细的序号会留空。也可直接填入全部设备/服务的摘要。无需以不实精度自动转换任何金额大写。
 - 本机备份：`python -m promaga --data ./data --backup ./promaga-backup.sqlite3`，不会覆盖已有备份。容器：`docker compose exec -T promaga python3 -m promaga --backup /data/promaga-backup.sqlite3`，再 `docker compose cp promaga:/data/promaga-backup.sqlite3 ./promaga-backup.sqlite3`。备份含附件与成品，像真实资料一样保管。恢复前先停服务，保留现库及关联文件，将备份放到干净的数据目录并命名 `promaga.sqlite3` 后启动。
 
 ## 测试与选型

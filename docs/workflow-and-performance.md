@@ -26,3 +26,17 @@ python scripts/bench_workbench.py --source ../promaga-baseline --from-db /tmp/pr
 每段给 SQLite 合成库做独立副本，走实际 loopback HTTP。列表计时覆盖服务端返回、客户端读完整响应并解码到可取前 20 条。查看 `lookup_first_20_ids_sha256` 核对可见顺序完全一致，`returned_project_count` 与响应字节区分「全量结果」和「分页」。`first_ms` 不是冷磁盘值。CI 不把毫秒数写死，回归锁定列表不读全项目 JSON/文件 BLOB、按页有界、现有资料迁移与旧成品校验一致。
 
 本轮 Linux/Python 3.12/SQLite 3.55、1,200 项目×100 明细、目标项目 150 份材料。A→B→B→A 四段各 30 次，旧首页 P95 251–256 ms（366,107 字节，返回全部 1,200 条），新首页 1.59–2.43 ms（6,154 字节，只返回前 20 条），首 20 条的有序 ID 哈希一致。目标项目详情响应 50,658→29,633 字节，材料可另行翻页。只对这组隔离首屏负载负责；未把减少返回量说成全量提速。本轮没有改 Word/Excel 渲染算法、8 MiB 文件下载路径或生产容量。
+
+## 模板标记较多时的浏览器复测
+
+仅用于开发验收，可选安装 Playwright 和 Chromium；应用部署不需要 Node 或 Playwright。第一次准备测试工具时需要联网。以 120 条合成明细和 36 个已绑定标记反复打开真实「模板与绑定」页：
+
+```sh
+npm install --no-save --no-package-lock playwright@1.66.0
+npx playwright install chromium
+node scripts/bench_template_binding.cjs
+```
+
+脚本也接受待对照源码目录作为参数：`node scripts/bench_template_binding.cjs ../promaga-listing-baseline`。可用 `MAX_BINDING_OPTIONS=1000` 在新版增加一个只检查节点数量的门槛，不依赖 CPU 时钟。数据是每次新建的临时 SQLite；测试前不上传真实模板或签名。测量项区分同步进入标签页、再等待两个浏览器帧及原生选项个数；不能当成办公文件生成耗时。
+
+同机 Chromium 160、1440×900、相同合成数据与已保存字段，按 A→B→B→A 各打开 6 次：原生下拉选项由 52,740 降至 540；同步切入的组内中位数由 1,702–1,759 ms 降至 48–49 ms，等待两个浏览器帧后的组内中位数由 1,777–1,850 ms 降至约 67 ms。另用实际页面验证既有绑定不变、修改到第 200 条以及不存在的序号留空，Word/Excel 均读取同一字段契约。此项不改变 SQLite、模板格式或文档渲染速度。

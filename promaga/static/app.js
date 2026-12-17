@@ -373,16 +373,51 @@ const extraSources={
  equipment_total:'设备金额合计',service_total:'服务金额合计',items_total:'全部金额合计',
  equipment_summary:'设备明细摘要',service_summary:'服务明细摘要',items_summary:'全部明细摘要'
 };
+const itemGroups={equipment:'设备明细',service:'服务明细',items:'全部明细'};
+const itemFields={name:'名称',spec:'规格',quantity:'数量',unit:'单位',unit_price:'单价',notes:'备注'};
+const itemSource=/^(equipment|service|items)\.([1-9]\d?|1\d\d|200)\.(name|spec|quantity|unit|unit_price|notes)$/;
 function allSources(p,t){
- const opts=new Map([...baseFields, ...Object.entries(extraSources)]);
+ const opts=new Map([...baseFields,...Object.entries(extraSources)]);
  for(const k of Object.keys(p.fields||{}))opts.set('fields.'+k,'自定义 · '+k);
- for(const [prefix,label,items] of [
-  ['equipment','设备',(p.items||[]).filter(x=>x.type==='equipment')],
-  ['service','服务',(p.items||[]).filter(x=>x.type==='service')],['items','明细',p.items||[]]
- ])for(let i=1;i<=Math.min(items.length,200);i++)for(const [k,caption] of [['name','名称'],['spec','规格'],['quantity','数量'],['unit','单位'],['unit_price','单价'],['notes','备注']])
-  opts.set(prefix+'.'+i+'.'+k,label+' '+i+' · '+caption);
- for(const v of Object.values(t.bindings||{}))if(v.kind==='field'&&v.source&&!opts.has(v.source))opts.set(v.source,'已保存 · '+v.source);
- return [...opts.entries()];
+ for(const v of Object.values(t.bindings||{}))
+  if(v.kind==='field'&&v.source&&!itemSource.test(v.source)&&!opts.has(v.source))opts.set(v.source,'已保存 · '+v.source);
+ return [['','请选择项目字段'],...opts];
+}
+function bindingFieldEditor(initial,sources,counts){
+ const indexed=itemSource.exec(initial);
+ let group=indexed?.[1]||'project',projectSource=indexed?'':initial;
+ let read=()=>projectSource;
+ const slots=new Map(indexed?[[indexed[1],{index:indexed[2],key:indexed[3]}]]:[]);
+ const groupSelect=select('source-group',[['project','项目字段'],...Object.entries(itemGroups)],group);
+ const controls=el('div',{cls:'binding-source-controls'});
+ const node=el('div',{cls:'binding-source'},field('来源分组',groupSelect),controls);
+ function show(){
+  controls.replaceChildren();
+  if(group==='project'){
+   const fieldSelect=select('source-field',sources,projectSource);
+   fieldSelect.required=true;
+   fieldSelect.onchange=()=>{projectSource=fieldSelect.value;};
+   controls.append(field('读取字段',fieldSelect));
+   read=()=>fieldSelect.value;
+   return;
+  }
+  const last=slots.get(group)||{index:'1',key:'name'};
+  slots.set(group,last);
+  const slot=input('source-row',last.index,{type:'number',inputmode:'numeric',min:1,max:200,step:1,required:true});
+  slot.oninput=()=>{last.index=slot.value;};
+  const fieldSelect=select('source-field',Object.entries(itemFields),last.key);
+  fieldSelect.onchange=()=>{last.key=fieldSelect.value;};
+  controls.append(el('div',{cls:'binding-index-grid'},field('条目序号',slot),field('读取字段',fieldSelect)),
+   note('当前项目有 '+counts[group]+' 条；序号可设为 1–200，超出实际条目的位置生成时留空。'));
+  read=()=>{
+   const index=slot.valueAsNumber;
+   if(!Number.isInteger(index)||index<1||index>200)throw Error('明细条目序号须为 1–200 的整数。');
+   return group+'.'+index+'.'+fieldSelect.value;
+  };
+ }
+ groupSelect.onchange=()=>{group=groupSelect.value;show();};
+ show();
+ return {node,value:()=>read()};
 }
 function showTemplates(p){
  const t=s.templates.find(x=>x.id===s.templateId);
@@ -392,19 +427,21 @@ function showTemplates(p){
  intro.append(el('hr',{cls:'divider'}),templateSelect('当前模板',()=>render()));
  if(!t.markers?.length)return [intro,section(empty('没有识别到标记。请在模板中输入形如 {{项目名称}} 的文字后重新上传。'))];
  const bindingForm=el('form',{cls:'stack'});
- const lines=[];
+ const lines=[],sources=allSources(p,t);
+ const counts={equipment:0,service:0,items:(p.items||[]).length};
+ for(const item of p.items||[])if(item.type==='equipment'||item.type==='service')counts[item.type]++;
  for(const m of t.markers){
   const current=t.bindings?.[m.key];
   const alias=baseFields.find(([,label])=>label===m.key)?.[0];
   const types=[['','请选择绑定方式'],...Object.entries(boundKinds)];
   const mode=select('',types,current?.kind||(alias?'field':''));
   const destination=el('div');
-  let value=null, selectedField=current?.source||alias||'', fixedText=current?.value||'';
+  let value=null,sourceEditor=null,fixedText=current?.value||'';
   function refresh(){
    destination.replaceChildren();
    if(mode.value==='field'){
-    value=select('',[['','请选择项目字段'],...allSources(p,t)],selectedField);
-    value.onchange=()=>{selectedField=value.value;};destination.append(field('读取字段',value));value.required=true;
+    sourceEditor??=bindingFieldEditor(current?.source||alias||'',sources,counts);
+    destination.append(sourceEditor.node);
    }else if(mode.value==='fixed'){
     value=input('',fixedText,{maxlength:2000});value.oninput=()=>{fixedText=value.value;};destination.append(field('填入内容',value));
    }else{value=null;destination.append(note(mode.value==='blank'?'生成时移除标记；模板的下划线和边框仍保留。':mode.value==='signature'?'每次生成时单独选择 PNG，不默认使用旧签名。':'绑定后可重复直出文件。'));}
@@ -412,7 +449,7 @@ function showTemplates(p){
   mode.required=true;mode.onchange=refresh;refresh();
   const areas=el('details',{},el('summary',{},'查看位置（'+m.locations.length+'）'),el('ul',{},m.locations.map(x=>el('li',{},x))));
   bindingForm.append(el('article',{cls:'record binding'},el('div',{},el('code',{},'{{'+m.key+'}}'),areas),field('绑定方式',mode),destination));
-  lines.push([m.key,()=>({kind:mode.value,...(mode.value==='field'?{source:value.value}:mode.value==='fixed'?{value:value.value}:{})})]);
+  lines.push([m.key,()=>({kind:mode.value,...(mode.value==='field'?{source:sourceEditor.value()}:mode.value==='fixed'?{value:value.value}:{})})]);
  }
  const submit=el('button',{type:'submit',cls:'primary'},'保存绑定');bindingForm.append(el('div',{cls:'actions'},submit));
  bindingForm.onsubmit=e=>{e.preventDefault();void busy(submit,async()=>{

@@ -1,3 +1,11 @@
+<script>
+import { shallowReactive } from 'vue';
+
+// Keep only the transport disposition across Office remounts, never input or output data.
+const outstandingGeneration = shallowReactive(new Map());
+const confirmedRejection = new Set([400, 403, 404, 409, 413, 422, 429]);
+</script>
+
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Alert, Button, Checkbox, Empty, Form, Input, InputNumber, Modal, Pagination, Select, Table } from 'ant-design-vue';
@@ -43,11 +51,10 @@ const templateColumns = [
 const kindOptions = opts([['', '全部格式'], ['docx', 'Word · DOCX'], ['xlsx', 'Excel · XLSX']]);
 
 const templates = ref([]);
+const templatesById = computed(() => new Map(templates.value.map(template => [template.id, template])));
 const libraryLoading = ref(false);
 const libraryError = ref('');
-const selected = computed(() => templates.value.find(t => t.id === props.templateId) ?? templates.value[0]);
-const generationTemplateId = ref('');
-const generationTemplate = computed(() => templates.value.find(t => t.id === generationTemplateId.value));
+const selected = computed(() => templatesById.value.get(props.templateId) ?? templates.value[0]);
 const templateLabels = computed(() => {
   const idsByName = new Map();
   for (const t of templates.value) {
@@ -130,9 +137,8 @@ const missingFor = template => (template?.markers || []).filter(m => !bindingFor
 const generationTemplates = computed(() => templates.value.map(template => ({ ...template,
   ...templateLabels.value.get(template.id), missing: missingFor(template),
 })));
-const missing = computed(() => missingFor(generationTemplate.value));
-const signatureKeys = computed(() => Object.entries(generationTemplate.value?.bindings || {})
-  .filter(([, b]) => b.kind === 'signature').map(([k]) => k));
+const signingKeys = template => Object.entries(template?.bindings || {})
+  .filter(([, binding]) => binding.kind === 'signature').map(([key]) => key);
 
 function setTemplate(id) {
   emit('update:templateId', id || '');
@@ -155,7 +161,7 @@ async function loadTemplates() {
   }
 }
 function switchTemplate(id) {
-  if (!saving.value && !generating.value) setTemplate(id);
+  if (!saving.value) setTemplate(id);
 }
 function replaceTemplate(template) {
   templates.value = [template, ...templates.value.filter(t => t.id !== template.id)];
@@ -255,23 +261,56 @@ async function saveBindings() {
   }
 }
 
-const generating = ref(false);
-const generationError = ref('');
+const generationLimit = 20;
+const selectedForGeneration = ref([]);
+const generationRows = ref([]);
+const generationMessage = ref('');
+const activeBatch = ref(null);
+let generationTurn = 0;
+let resultKey = 0;
+const scopeKey = (projectId, templateId) => projectId + '/' + templateId;
+const statusOf = id => outstandingGeneration.get(scopeKey(props.project.id, id));
+const eligible = id => {
+  const template = templatesById.value.get(id);
+  return template && template.markers?.length && !missingFor(template).length && !statusOf(id);
+};
+const batchIds = computed(() => selectedForGeneration.value.filter(eligible));
+const canGenerate = computed(() => props.tab === 'outputs' && alive && !libraryLoading.value && !libraryError.value && !activeBatch.value);
+const selectionConfig = computed(() => ({
+  selectedRowKeys: batchIds.value,
+  preserveSelectedRowKeys: true,
+  getCheckboxProps: record => ({
+    disabled: !canGenerate.value || !eligible(record.id),
+    'aria-label': '勾选模板：' + record.name + (record.suffix ? '，编号 ' + record.suffix : ''),
+  }),
+  onChange: keys => {
+    if (!canGenerate.value) return;
+    const valid = keys.filter(eligible);
+    if (valid.length > generationLimit) {
+      generationMessage.value = '每批最多生成 ' + generationLimit + ' 份。请减少勾选项。';
+      return;
+    }
+    generationMessage.value = '';
+    selectedForGeneration.value = valid;
+  },
+}));
+const resultLabels = {
+  pending: '等待生成', generating: '生成中', succeeded: '已生成并归档', failed: '生成失败', uncertain: '结果未确认',
+};
+const unknownTarget = ref(null);
+const signatureTarget = ref(null);
+const signatureError = ref('');
 const signatureConsent = ref(false);
 const files = ref(Object.create(null));
+const encodingSignature = ref(false);
+const signatureKeys = computed(() => signingKeys(templatesById.value.get(signatureTarget.value?.id)));
 const blankSignatures = computed(() => signatureKeys.value.filter(key => !files.value[key]));
-const inputVersion = ref(0);
-const generateProjectKey = computed(() => props.project.id + '/' + (generationTemplate.value?.id || '') + '/' + (generationTemplate.value?.revision || 0));
-const generationHeading = ref(null);
-const directOutput = ref(null);
-const directDownload = ref(null);
-const currentDirectOutput = computed(() => props.tab === 'outputs' && directOutput.value?.scope === generateProjectKey.value ? directOutput.value : null);
-let generationTurn = 0;
-async function selectGenerationTemplate(id) {
-  if (libraryLoading.value || libraryError.value || !templates.value.some(t => t.id === id)) return;
-  generationTemplateId.value = id;
-  await nextTick();
-  generationHeading.value?.focus();
+const signatureOrigin = ref(null);
+const signatureInput = ref(null);
+
+function displayTemplate(id) {
+  const template = templateLabels.value.get(id);
+  return template ? template.name + (template.suffix ? ' · 编号 ' + template.suffix : '') : '';
 }
 function openTemplateBindings(id) {
   setTemplate(id);
@@ -279,23 +318,78 @@ function openTemplateBindings(id) {
 }
 function updateSignatureFile(key, file) {
   files.value[key] = file;
-  // Approval covers the currently selected set, not a later file selection.
   signatureConsent.value = false;
-  generationError.value = '';
+  signatureError.value = '';
 }
-function resetSignatures() {
+function clearSignatureInputs() {
   signatureConsent.value = false;
   files.value = Object.create(null);
-  inputVersion.value++;
+  signatureError.value = '';
 }
-watch([generateProjectKey, () => props.tab], () => {
-  generationTurn++;
-  resetSignatures();
-  generationError.value = '';
-  directOutput.value = null;
-}, { flush: 'sync' });
+function dismissSignature() {
+  signatureTarget.value = null;
+  clearSignatureInputs();
+}
+function cancelSignature() {
+  if (!encodingSignature.value) dismissSignature();
+}
+function restoreSignatureFocus() {
+  const origin = signatureOrigin.value;
+  signatureOrigin.value = null;
+  if (!activeBatch.value && origin?.isConnected) void nextTick(() => origin.focus());
+}
+function unknownReminder(id) {
+  if (statusOf(id) === 'uncertain') unknownTarget.value = { projectId: props.project.id, id, label: displayTemplate(id) };
+}
+function clearUncertainty() {
+  const template = unknownTarget.value;
+  if (template?.projectId === props.project.id) {
+    const key = scopeKey(template.projectId, template.id);
+    if (outstandingGeneration.get(key) === 'uncertain') outstandingGeneration.delete(key);
+    generationMessage.value = '已解除此模板的暂缓生成，未发送任何请求。';
+  }
+  unknownTarget.value = null;
+}
+async function openSigned(id, event, retry = null) {
+  if (statusOf(id) === 'uncertain') return unknownReminder(id);
+  const template = templatesById.value.get(id);
+  if (!canGenerate.value || !eligible(id) || !signingKeys(template).length) return;
+  clearSignatureInputs();
+  signatureOrigin.value = event?.currentTarget || document.activeElement;
+  signatureTarget.value = { id, projectId: props.project.id, turn: generationTurn, retry };
+  await nextTick();
+  signatureInput.value?.querySelector('input[type=file]')?.focus();
+}
+async function submitSigned() {
+  const target = signatureTarget.value;
+  if (!target || !canGenerate.value || encodingSignature.value || !eligible(target.id)) return;
+  encodingSignature.value = true;
+  signatureError.value = '';
+  try {
+    const entries = signatureKeys.value.flatMap(key => files.value[key] ? [[key, checkedFile(files.value[key], 2)]] : []);
+    if (!entries.length) throw Error('请选择至少一张 PNG；如果不需要图片，请直接使用列表中的「生成」。');
+    if (entries.some(([, file]) => !/\.png$/i.test(file.name))) throw Error('签名只接受 PNG 文件。');
+    if (!signatureConsent.value) throw Error('请确认你有权使用选中的签名图片。');
+    const value = Object.fromEntries(await Promise.all(entries.map(async ([key, file]) =>
+      [key, { name: file.name, data: await encodeFile(file) }])));
+    if (!alive || props.tab !== 'outputs' || target.turn !== generationTurn || signatureTarget.value !== target) return;
+    dismissSignature();
+    await runGeneration([target.id], { signatures: value, signature_confirmed: true }, target.retry);
+  } catch (e) {
+    if (alive && signatureTarget.value === target) signatureError.value = e.message;
+  } finally {
+    encodingSignature.value = false;
+  }
+}
+
 watch([() => props.project.id, () => props.tab], () => {
-  generationTemplateId.value = '';
+  generationTurn++;
+  activeBatch.value = null;
+  selectedForGeneration.value = [];
+  generationRows.value = [];
+  generationMessage.value = '';
+  unknownTarget.value = null;
+  dismissSignature();
 }, { flush: 'sync' });
 
 const archiveRows = ref([]);
@@ -369,50 +463,87 @@ watch([() => props.project.id, () => props.tab], () => {
   void loadArchive(1);
 }, { immediate: true });
 
-async function generate(event) {
-  const template = generationTemplate.value;
-  if (!template || missing.value.length || generating.value || libraryError.value || libraryLoading.value) return;
+function generateOne(id) {
+  if (statusOf(id) === 'uncertain') return unknownReminder(id);
+  return runGeneration([id]);
+}
+function generateSelected() {
+  return runGeneration(batchIds.value);
+}
+function retryGeneration(result, event) {
+  if ((result.status !== 'failed' && result.status !== 'uncertain') || !canGenerate.value) return;
+  if (statusOf(result.templateId) === 'uncertain') return unknownReminder(result.templateId);
+  if (result.signed) return openSigned(result.templateId, event, result);
+  return runGeneration([result.templateId], undefined, result);
+}
+async function runGeneration(ids, signing = null, retry = null) {
+  if (!canGenerate.value || !ids.length || ids.length > generationLimit) return;
+  const batch = [...new Set(ids)].filter(eligible).map(id => templatesById.value.get(id));
+  if (!batch.length) return;
   const projectId = props.project.id;
-  const scope = generateProjectKey.value;
   const turn = ++generationTurn;
-  const initiator = event?.submitter || document.activeElement;
-  const current = () => alive && props.tab === 'outputs' && turn === generationTurn && scope === generateProjectKey.value;
-  directOutput.value = null;
-  generationError.value = '';
-  generating.value = true;
+  const current = () => alive && props.tab === 'outputs' && props.project.id === projectId && turn === generationTurn;
+  const owner = Symbol('generation batch');
+  activeBatch.value = owner;
+  generationMessage.value = '';
+  const results = batch.map(t => retry || {
+    key: ++resultKey, templateId: t.id, label: displayTemplate(t.id), signed: Boolean(signing),
+    status: 'pending', detail: '', output: null,
+  });
+  if (!retry) generationRows.value = results;
+  const posted = new Set(batch.map(t => t.id));
+  selectedForGeneration.value = selectedForGeneration.value.filter(id => !posted.has(id));
+  let archiveNeedsRefresh = false;
   try {
-    const entries = [];
-    for (const k of signatureKeys.value) {
-      const file = files.value[k];
-      if (!file?.size) continue;
-      checkedFile(file, 2);
-      if (!/\.png$/i.test(file.name)) throw Error('签名只接受 PNG 文件。');
-      entries.push([k, file]);
+    for (let i = 0; i < batch.length; i++) {
+      if (!current()) break;
+      const t = batch[i];
+      const item = retry || generationRows.value[i];
+      const key = scopeKey(projectId, t.id);
+      if (outstandingGeneration.has(key)) {
+        item.status = outstandingGeneration.get(key) === 'uncertain' ? 'uncertain' : 'failed';
+        item.detail = '此模板已有尚待核对的生成请求，请查看生成记录。';
+        continue;
+      }
+      item.status = 'generating';
+      item.detail = '';
+      item.output = null;
+      outstandingGeneration.set(key, 'pending');
+      try {
+        const { output } = await api('/api/projects/' + pathPart(projectId) + '/generate', {
+          template_id: t.id,
+          ...(signing || { signatures: {}, signature_confirmed: false }),
+        });
+        if (!/^[a-f0-9]{32}$/.test(output?.id || '') || typeof output.name !== 'string' || !output.name || output.kind !== t.kind) {
+          throw Error('系统未返回可核对的成品。');
+        }
+        outstandingGeneration.delete(key);
+        archiveNeedsRefresh = true;
+        if (current()) {
+          item.status = 'succeeded';
+          item.output = output;
+        }
+      } catch (e) {
+        const definite = e.appError && confirmedRejection.has(e.status);
+        if (definite) outstandingGeneration.delete(key);
+        else {
+          outstandingGeneration.set(key, 'uncertain');
+          archiveNeedsRefresh = true;
+        }
+        if (current()) {
+          item.status = definite ? 'failed' : 'uncertain';
+          item.detail = definite ? e.message : '可能已归档。请先核对生成记录，系统不会自动重试。';
+        }
+      }
     }
-    const consent = signatureConsent.value;
-    if (entries.length && !consent) throw Error('请确认你有权使用选中的签名图片。');
-    const signatures = Object.fromEntries(await Promise.all(entries.map(async ([k, file]) =>
-      [k, { name: file.name, data: await encodeFile(file) }])));
-    if (!current()) return;
-    const { output } = await api('/api/projects/' + pathPart(projectId) + '/generate', {
-      template_id: template.id, signatures, signature_confirmed: consent,
-    });
-    if (!current()) return;
-    resetSignatures();
-    if (!/^[a-f0-9]{32}$/.test(output?.id || '') || typeof output.name !== 'string' || !output.name || output.kind !== template.kind) {
-      throw Error('系统未返回可确认的文件。请先在生成记录中核对，勿立即重复生成。');
-    }
-    directOutput.value = { scope, id: output.id, name: output.name };
-    emit('notice', { message: '文件已生成并归档：' + output.name });
-    void loadArchive(1);
-    await nextTick();
-    if (current() && (document.activeElement === initiator || document.activeElement === document.body)) {
-      directDownload.value?.$el?.focus();
-    }
-  } catch (e) {
-    if (current()) generationError.value = e.message;
   } finally {
-    generating.value = false;
+    if (activeBatch.value === owner) activeBatch.value = null;
+    if (current()) {
+      if (archiveNeedsRefresh) void loadArchive(1);
+      if (batch.length === 1 && results[0].status === 'succeeded') {
+        emit('notice', { message: '文件已生成并归档：' + results[0].output.name });
+      }
+    }
   }
 }
 
@@ -531,60 +662,59 @@ onBeforeUnmount(() => {
           <Empty description="请先在模板与绑定页上传模板。" />
           <Button @click="emit('change-tab', 'templates', { focus: true })">前往模板与绑定</Button>
         </div>
-        <Table v-else-if="!libraryError" class="output-templates" data-testid="output-template-list"
-          aria-label="可用模板" size="small" row-key="id" :columns="templateColumns" :data-source="generationTemplates" :pagination="templatePagination">
-          <template #bodyCell="{ column, record }">
-            <template v-if="column.key === 'name'">
-              <div :id="'output-template-' + record.id">
-                <span>{{ record.name }}</span>
-                <span v-if="record.suffix" class="template-id">编号 {{ record.suffix }}</span>
-              </div>
-            </template>
-            <template v-else-if="column.key === 'kind'">{{ kindTitle(record.kind) }}</template>
-            <template v-else-if="column.key === 'actions'">
-              <template v-if="record.missing.length">
-                <div class="office-note">尚有 {{ record.missing.length }} 项未绑定</div>
-                <Button size="small" :aria-describedby="'output-template-' + record.id" @click="openTemplateBindings(record.id)">设置绑定</Button>
+        <template v-else-if="!libraryError">
+          <div class="generation-toolbar" data-testid="template-generation-toolbar">
+            <span role="status">已选 {{ batchIds.length }} 份<span v-if="generationTemplates.length > generationLimit">（每批最多 {{ generationLimit }} 份）</span></span>
+            <Button data-testid="batch-generate" type="primary" :disabled="!canGenerate || !batchIds.length"
+              :loading="!!activeBatch" @click="generateSelected">生成</Button>
+            <Button data-testid="clear-generation-selection" :disabled="!canGenerate || !batchIds.length"
+              @click="selectedForGeneration = []">清空选择</Button>
+          </div>
+          <Alert v-if="generationMessage" class="office-alert" show-icon type="info" :message="generationMessage" />
+          <Table class="output-templates" data-testid="output-template-list" aria-label="可用模板"
+            size="small" row-key="id" :columns="templateColumns" :data-source="generationTemplates"
+            :pagination="templatePagination" :row-selection="selectionConfig">
+            <template #bodyCell="{ column, record }">
+              <template v-if="column.key === 'name'">
+                <div :id="'output-template-' + record.id">
+                  <span>{{ record.name }}</span>
+                  <span v-if="record.suffix" class="template-id">编号 {{ record.suffix }}</span>
+                </div>
               </template>
-              <span v-else-if="generationTemplateId === record.id" class="template-selected">已选中</span>
-              <Button v-else size="small" :aria-describedby="'output-template-' + record.id" @click="selectGenerationTemplate(record.id)">选择此模板</Button>
+              <template v-else-if="column.key === 'kind'">{{ kindTitle(record.kind) }}</template>
+              <template v-else-if="column.key === 'actions'">
+                <div v-if="record.missing.length">
+                  <div class="office-note">尚有 {{ record.missing.length }} 项未绑定</div>
+                  <Button size="small" :aria-describedby="'output-template-' + record.id" @click="openTemplateBindings(record.id)">设置绑定</Button>
+                </div>
+                <div v-else class="template-generation-actions">
+                  <Button data-testid="generate-template" size="small" :aria-describedby="'output-template-' + record.id"
+                    :disabled="!canGenerate || statusOf(record.id) === 'pending'" @click="generateOne(record.id)">生成</Button>
+                  <Button v-if="signingKeys(record).length" data-testid="generate-template-with-signature" type="link" size="small"
+                    :aria-describedby="'output-template-' + record.id" :disabled="!canGenerate || statusOf(record.id) === 'pending'"
+                    @click="openSigned(record.id, $event)">带签名生成</Button>
+                  <span v-if="statusOf(record.id) === 'uncertain'" class="office-note">上次结果未确认</span>
+                </div>
+              </template>
             </template>
-          </template>
-        </Table>
-        <Form v-if="generationTemplate && !libraryError && !libraryLoading"
-          class="office-generate" layout="vertical" @submit="generate">
-          <h3 ref="generationHeading" tabindex="-1" class="generation-heading">生成 {{ generationTemplate.name }}
-            <span v-if="templateLabels.get(generationTemplate.id)?.suffix" class="template-id">编号 {{ templateLabels.get(generationTemplate.id).suffix }}</span>
-          </h3>
-          <Alert v-if="missing.length" type="warning" show-icon message="模板绑定未完成" :description="'尚未配置：' + missing.join('、')">
-            <template #action><Button @click="openTemplateBindings(generationTemplate.id)">设置绑定</Button></template>
-          </Alert>
-          <template v-else>
-            <Alert v-if="signatureKeys.length" class="office-alert" type="info" show-icon message="图片只盖入本次文件"
-              description="签名图片不单独入库，不是数字证书签名或代签。未选文件的位置留空。更换图片后需重新确认授权。" />
-            <Alert v-if="blankSignatures.length" class="office-alert" type="warning" show-icon
-              :message="'以下签名位置将留空：' + blankSignatures.join('、')" description="若要填写文字，请在「模板与绑定」中改为读取项目字段。" />
-            <div :key="inputVersion" class="signature-fields">
-              <FormItem v-for="(key, i) in signatureKeys" :key="key" :label="'位置：' + key" :html-for="'signature-file-' + i"
-                extra="只接受 PNG，最多 2 MiB。">
-                <input :id="'signature-file-' + i" :name="'png-' + i" type="file" accept=".png,image/png"
-                  :disabled="generating" @change="updateSignatureFile(key, $event.target.files[0])" />
-              </FormItem>
-            </div>
-            <FormItem v-if="signatureKeys.length">
-              <Checkbox v-model:checked="signatureConsent" name="signature_confirmed" :disabled="generating">
-                我有权使用本次选中的签名图片，并确认仅盖入当前所选位置。
-              </Checkbox>
-            </FormItem>
-            <Alert v-if="generationError" class="office-alert" type="error" show-icon role="alert" :message="generationError" />
-            <Button type="primary" html-type="submit" :loading="generating">生成并归档</Button>
-          </template>
-        </Form>
-        <section v-if="currentDirectOutput" class="office-direct-result" data-testid="direct-output" aria-labelledby="direct-output-title">
-          <h3 id="direct-output-title">本次生成的文件</h3>
-          <p>{{ currentDirectOutput.name }}</p>
-          <Button ref="directDownload" type="primary"
-            :href="'/api/outputs/' + pathPart(currentDirectOutput.id) + '/download'">下载本次生成文件</Button>
+          </Table>
+        </template>
+        <section v-if="generationRows.length" class="office-direct-result" data-testid="direct-output" aria-labelledby="direct-output-title">
+          <h3 id="direct-output-title">本次生成结果</h3>
+          <ul aria-live="polite" class="generation-results">
+            <li v-for="result in generationRows" :key="result.key" data-testid="generation-result-row" :data-template-id="result.templateId" :data-status="result.status">
+              <div class="generation-result-line">
+                <strong>{{ result.label }}</strong><span>{{ resultLabels[result.status] }}</span>
+                <Button v-if="result.output" type="link" :href="'/api/outputs/' + pathPart(result.output.id) + '/download'">下载本次生成文件</Button>
+                <Button v-else-if="result.status === 'failed'" size="small" :disabled="!canGenerate"
+                  @click="retryGeneration(result, $event)">重试</Button>
+                <Button v-else-if="result.status === 'uncertain'" size="small" :disabled="!canGenerate"
+                  @click="unknownReminder(result.templateId)" v-show="statusOf(result.templateId) === 'uncertain'">核对生成记录</Button>
+              </div>
+              <p v-if="result.output">{{ result.output.name }}</p>
+              <p v-if="result.detail" class="office-note">{{ result.detail }}</p>
+            </li>
+          </ul>
         </section>
       </section>
 
@@ -634,6 +764,44 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
+    <Modal transition-name="" mask-transition-name="" :open="Boolean(signatureTarget)" title="带签名生成" :mask-closable="false"
+      :keyboard="!encodingSignature" :closable="!encodingSignature" :footer="null" destroy-on-close
+      @cancel="cancelSignature" :after-close="restoreSignatureFocus">
+      <div v-if="signatureTarget" ref="signatureInput">
+        <p class="office-note">项目：{{ project.name }} · 模板：{{ displayTemplate(signatureTarget.id) }}</p>
+        <Form layout="vertical" @submit="submitSigned">
+          <Alert class="office-alert" type="info" show-icon message="图片只盖入本次文件"
+            description="签名图片不单独入库，不是数字证书签名或代签。更换图片后需重新确认授权。" />
+          <Alert v-if="blankSignatures.length" type="warning" show-icon
+            :message="'以下签名位置将留空：' + blankSignatures.join('、')" description="如不使用图片，请直接使用模板行中的「生成」。" />
+          <FormItem v-for="(key, i) in signatureKeys" :key="key" :label="'位置：' + key" :html-for="'signature-file-' + i"
+            extra="只接受 PNG，最多 2 MiB。">
+            <input :id="'signature-file-' + i" :name="'png-' + i" type="file" accept=".png,image/png" :disabled="encodingSignature"
+              @change="updateSignatureFile(key, $event.target.files[0])" />
+          </FormItem>
+          <FormItem>
+            <Checkbox v-model:checked="signatureConsent" name="signature_confirmed" :disabled="encodingSignature">
+              我有权使用本次选中的签名图片，并确认仅盖入当前所选位置。
+            </Checkbox>
+          </FormItem>
+          <Alert v-if="signatureError" class="office-alert" type="error" show-icon role="alert" :message="signatureError" />
+          <div class="office-modal-actions">
+            <Button :disabled="encodingSignature" @click="cancelSignature">取消</Button>
+            <Button type="primary" html-type="submit" :loading="encodingSignature">生成并归档</Button>
+          </div>
+        </Form>
+      </div>
+    </Modal>
+    <Modal transition-name="" mask-transition-name="" :open="Boolean(unknownTarget)" title="核对生成记录"
+      :mask-closable="false" :footer="null" @cancel="unknownTarget = null">
+      <p class="office-note">模板：{{ unknownTarget?.label }}</p>
+      <p>上次请求可能已生成文件。请先在下方生成记录查找；如有筛选，请清除筛选后再核对。解除限制不会自动生成文件。</p>
+      <div class="office-modal-actions">
+        <Button type="primary" @click="unknownTarget = null">返回查看</Button>
+        <Button @click="clearUncertainty">已核对，解除限制</Button>
+      </div>
+    </Modal>
+
     <Modal transition-name="" mask-transition-name="" v-model:open="uploadOpen" title="上传 Word 或 Excel 模板" :mask-closable="false" :keyboard="!uploading"
       :closable="!uploading" :footer="null" :destroy-on-close="true" @cancel="cancelUpload" :after-close="restoreUploadFocus">
       <Form layout="vertical" @submit="submitUpload">
@@ -674,10 +842,13 @@ onBeforeUnmount(() => {
 .office-view :deep(.ant-select-selection-search-input) { width: 100%; }
 .binding :deep(.ant-form-item), .office-filters :deep(.ant-form-item) { margin-bottom: 6px; min-width: 0; }
 .binding-actions { margin-top: 12px; justify-content: space-between; }
-.office-generate { padding-top: 14px; }
-.generation-heading { margin: 0 0 10px; overflow-wrap: anywhere; }
 .template-id { display: block; width: fit-content; color: var(--muted, #4b5652); font-size: .85rem; font-variant-numeric: tabular-nums; }
-.template-selected { color: var(--accent, #087e60); font-weight: 600; }
+.generation-toolbar, .template-generation-actions, .generation-result-line { display: flex; gap: 6px 12px; align-items: center; flex-wrap: wrap; }
+.generation-toolbar [role="status"] { margin-inline-end: auto; }
+.template-generation-actions { gap: 3px 5px; }
+.template-generation-actions :deep(.ant-btn-link) { padding-inline: 0; }
+.generation-results { margin-block: 0; padding-inline-start: 0; list-style: none; }
+.generation-results > li { padding-block: 8px; border-top: 1px solid var(--line, #d5dcd9); }
 .output-templates { margin-top: 10px; }
 .output-templates :deep(.ant-table-cell) { overflow-wrap: anywhere; vertical-align: middle; }
 .office-direct-result { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--line, #d5dcd9); border-left: 3px solid var(--accent, #087e60); overflow-wrap: anywhere; }
@@ -686,6 +857,7 @@ onBeforeUnmount(() => {
 @media (max-width: 420px) {
   .output-templates :deep(.ant-table-cell) { padding-inline: 5px; }
   .output-templates :deep(.ant-btn) { padding-inline: 5px; white-space: normal; }
+  .output-templates :deep(.ant-btn-link) { padding-inline: 0; }
 }
 .office-no-template { display: grid; justify-items: center; }
 .office-pagination { margin-top: 10px; }

@@ -1,6 +1,6 @@
 # Promaga · 项目与交付材料工作台
 
-把项目资料集中存一份，再用已有的 Word 或 Excel 母版生成独立交付文件。不用 Office、Docker 以外的框架、Node、外部数据库或云服务；应用由 Python 标准库和 SQLite 运行。Docker 和本机 Python 是两种任选其一的启动方式。
+把项目资料集中存一份，再用已有的 Word 或 Excel 母版生成独立交付文件。浏览器界面由 Vue 3 和 Ant Design Vue 构建，后端继续使用 Python 标准库和 SQLite。不依赖 Office、外部数据库或云服务。构建完成后，办公电脑不用安装 Node 或连接互联网。
 
 ## 启动
 
@@ -8,13 +8,19 @@
 docker compose up -d --build
 ```
 
-用浏览器打开 **http://127.0.0.1:8765**。Compose 默认只向本机发布端口；运行数据保存在命名卷 `promaga-data`。正常停止：`docker compose down`；不要加 `--volumes`（会删数据）。官方 Python 基础镜像已固定多架构摘要；首次构建需要能取得基础镜像，或先在联网机完成构建，用 `docker save promaga:local` / `docker load` 搬到离线机，再用 `docker compose up -d --no-build`。运行不需要联网。
+用浏览器打开 **http://127.0.0.1:8765**。Compose 默认只向本机发布端口；运行数据保存在命名卷 `promaga-data`。正常停止：`docker compose down`；不要加 `--volumes`（会删数据）。Docker 多阶段构建：Node 只负责在构建阶段编译前端；运行镜像只有 Python 服务与本地静态文件。首次构建需取得基础镜像和锁定的 npm 包。完全离线时，先在联网机完成构建，用 `docker save -o promaga-local.tar promaga:local` / `docker load -i promaga-local.tar` 搬到相同系统架构的离线机，再用 `docker compose up -d --no-build`。
 
-也可在 Linux、macOS 或 Windows 上使用 **Python 3.12+**，无需安装 PyPI 包：
+也可在 Linux、macOS 或 Windows 上使用 **Python 3.12+**，无需安装 PyPI 包。干净源码首次构建前端需 **Node 24**：
 
 ```sh
+cd web
+npm ci --ignore-scripts --no-audit --no-fund
+npm run build
+cd ..
 python -m promaga
 ```
+
+预构建离线启动：在联网机完成上述构建，将生成的 `promaga/ui_dist`（完整目录）和**同一提交**的 Python 源码复制到离线机。可直接运行 `python -m promaga`，或用 `python -m promaga --ui-dir ./离线前端` 指到可信的本地构建目录。在相同系统与架构上预热 npm 缓存后也可用 `npm ci --offline --ignore-scripts` 重新安装。只分发构建文件，勿带数据库、材料、模板、签名或 npm 缓存。
 
 Windows 若用 Python 启动器：`py -3.12 -m promaga`。可指定 `--data ./work-data` 和 `--port 8766`。默认数据库为 `./data/promaga.sqlite3`。**目前是单机个人工作台，未提供账号和多人权限；不要把端口开放给局域网或公网。** 数据库没有额外加密，请按敏感项目资料管理目录及备份。
 
@@ -46,4 +52,4 @@ Windows 若用 Python 启动器：`py -3.12 -m promaga`。可指定 `--data ./wo
 python -m unittest discover -s tests -v
 ```
 
-GitHub Actions 在 Linux、Windows、macOS 运行合成回归，另构建本地 Docker、启动并核对容器重建后数据保留。所有样例由源码合成，私有资料不入仓库。读 [选型与兼容性说明](docs/architecture.md)。
+GitHub Actions 在 Linux、Windows、macOS 运行 Python 合成回归，另在 Linux 用 Chromium 测实际 Ant 界面，并构建本地 Docker、核对容器重建后数据保留。所有样例由源码合成，私有资料不入仓库。读 [选型与兼容性说明](docs/architecture.md)。

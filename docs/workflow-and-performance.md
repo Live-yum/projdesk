@@ -32,11 +32,11 @@ python scripts/bench_workbench.py --source ../promaga-baseline --from-db /tmp/pr
 仅用于开发验收，可选安装 Playwright 和 Chromium；应用部署不需要 Node 或 Playwright。第一次准备测试工具时需要联网。以 120 条合成明细和 36 个已绑定标记反复打开真实「模板与绑定」页：
 
 ```sh
-npm install --no-save --no-package-lock playwright@1.66.0
-npx playwright install chromium
+(cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+(cd web && npm exec -- playwright install chromium)
 node scripts/bench_template_binding.cjs
 ```
 
-脚本也接受待对照源码目录作为参数：`node scripts/bench_template_binding.cjs ../promaga-listing-baseline`。可用 `MAX_BINDING_OPTIONS=1000` 在新版增加一个只检查节点数量的门槛，不依赖 CPU 时钟。数据是每次新建的临时 SQLite；测试前不上传真实模板或签名。测量项区分同步进入标签页、再等待两个浏览器帧及原生选项个数；不能当成办公文件生成耗时。
+脚本也接受待对照源码目录作为参数：`node scripts/bench_template_binding.cjs ../promaga-listing-baseline`。旧版可额外用 `MAX_BINDING_OPTIONS=1000` 限原生选项数量；真实 Ant 版本直接检查实际组件、字段选项及绑定规模，不锁毫秒数。每次新建临时 SQLite，不读真实资料。现行测量是浏览器点击到可用，另等两个渲染帧，不能直接与过去同步 DOM 回调的毫秒数相比，更不是文档生成时间。
 
-同机 Chromium 160、1440×900、相同合成数据与已保存字段，按 A→B→B→A 各打开 6 次：原生下拉选项由 52,740 降至 540；同步切入的组内中位数由 1,702–1,759 ms 降至 48–49 ms，等待两个浏览器帧后的组内中位数由 1,777–1,850 ms 降至约 67 ms。另用实际页面验证既有绑定不变、修改到第 200 条以及不存在的序号留空，Word/Excel 均读取同一字段契约。此项不改变 SQLite、模板格式或文档渲染速度。
+迁移前历史记录（原生下拉）：同机 Chromium 160、1440×900、相同合成数据与已保存字段，按 A→B→B→A 各打开 6 次：原生下拉选项由 52,740 降至 540；同步切入的组内中位数由 1,702–1,759 ms 降至 48–49 ms，等待两个浏览器帧后的组内中位数由 1,777–1,850 ms 降至约 67 ms。另用实际页面验证既有绑定不变、修改到第 200 条以及不存在的序号留空，Word/Excel 均读取同一字段契约。此项不改变 SQLite、模板格式或文档渲染速度。

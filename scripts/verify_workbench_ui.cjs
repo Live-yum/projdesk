@@ -7,7 +7,7 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { chromium } = require(process.env.PROMAGA_BROWSERS_MODULE || 'playwright');
+const { chromium } = require(process.env.PROMAGA_BROWSERS_MODULE || '../web/node_modules/playwright');
 
 const src = path.resolve(process.env.PROMAGA_SOURCE || process.cwd());
 const python = process.env.PROMAGA_PYTHON || 'python';
@@ -22,7 +22,11 @@ const ledgers = {
   '设备与服务':'设备与服务明细', '待办':'项目待办', '项目材料':'项目材料', '直出与归档':'生成记录',
 };
 const exact = name => ({ name, exact: true });
-function button(p, name) { return p.getByRole('button', exact(name)); }
+function button(p, name) {
+  // Ant may add a typographic space to two-character Chinese button captions.
+  const spaced = /^[\u4e00-\u9fff]{2}$/.test(name) ? new RegExp('^'+[...name].join('\\s*')+'$') : name;
+  return p.getByRole('button', exact(spaced));
+}
 function text(p, value) { return p.getByText(value, { exact: true }); }
 async function focused(p, locator) {
   await p.waitForFunction(el => document.activeElement === el, await locator.elementHandle());
@@ -33,17 +37,40 @@ async function widthFits(p) {
 }
 async function ledger(p,name) {
   const panel=p.getByRole('tabpanel');
-  const table=panel.getByRole('table',exact(ledgers[name]));
+  const ant=panel.locator('.ant-table');
+  await ant.waitFor();
+  const table=ant.locator('table').first();
   await table.waitFor();
-  assert(await table.evaluate(n=>n instanceof HTMLTableElement),'ledger must be a native table');
-  const headers=table.locator(':scope > thead th[scope=col]');
-  assert((await headers.count())>=3,'ledger must label its columns');
-  const rows=table.locator(':scope > tbody > tr');
-  assert((await rows.count())>0,'test ledger must contain actual sample records');
-  assert(await rows.evaluateAll(rs=>rs.every(r=>r.querySelector('th[scope=row]') &&
-    getComputedStyle(r).boxShadow==='none')),'name each row and do not visually turn rows back into floating cards');
-  assert.equal(await panel.locator('article.record').count(),0,'entry cards cannot replace ledger table rows');
+  const minHeaderCount=await p.evaluate(()=>innerWidth<650?2:3);
+  assert((await table.locator('thead th').count())>=minHeaderCount,
+    name+': Ant Table must have semantic column headings');
+  assert((await table.locator('tbody > tr').count())>0,name+': test needs a record');
+  assert.equal(await panel.locator('article.record').count(),0,'cards cannot replace ledger rows');
   return table;
+}
+async function pick(p,scope,label,option) {
+  const field=scope.getByRole('combobox',exact(label));
+  await field.waitFor();
+  assert(await field.evaluate(n=>!!n.closest('.ant-select')),label+' must be an Ant Select');
+  await field.scrollIntoViewIfNeeded();
+  await field.focus();
+  await p.keyboard.press('ArrowDown');
+  // Scope to the popup this input actually controls; another popup may be fading out.
+  const controls=await field.getAttribute('aria-controls');
+  assert(controls,label+' must identify its own Ant listbox');
+  const popup=p.locator('.ant-select-dropdown').filter({
+    has:p.locator('[id='+JSON.stringify(controls)+']'),
+  });
+  const optionCells=popup.locator('.ant-select-item-option-content');
+  await popup.getByText(option,{exact:true}).first().waitFor();
+  const target=(await optionCells.allTextContents()).findIndex(content=>content.trim()===option);
+  assert(target>=0,'visible Ant option '+option);
+  const active=await field.getAttribute('aria-activedescendant');
+  const from=Number(active?.split('_').at(-1));
+  assert(Number.isSafeInteger(from),'Ant identifies the current option for keyboard users');
+  for(let i=0;i<Math.abs(target-from);i++) await p.keyboard.press(target>from?'ArrowDown':'ArrowUp');
+  await p.keyboard.press('Enter');
+  await p.waitForFunction(el=>el.getAttribute('aria-expanded')==='false',await field.elementHandle());
 }
 async function settleProject(p, heading) {
   await p.getByRole('heading', exact(heading)).waitFor();
@@ -53,7 +80,6 @@ async function chooseTab(p, name) {
   await tab.click();
   assert.equal(await tab.getAttribute('aria-selected'), 'true');
   await p.getByRole('tabpanel').waitFor();
-  await p.waitForFunction(() => !document.querySelector('#work-panel [aria-busy=true]'));
   await widthFits(p);
 }
 async function startApp(tmp) {
@@ -88,6 +114,12 @@ async function main() {
       viewport:{width:1440,height:980}, locale:'zh-CN', timezoneId:'Asia/Shanghai',
       reducedMotion:'reduce', acceptDownloads:true,
     });
+    await context.addInitScript(() => {
+      globalThis.__promagaCspViolations = [];
+      document.addEventListener('securitypolicyviolation', event => {
+        globalThis.__promagaCspViolations.push(event.violatedDirective);
+      });
+    });
     context.on('page', p => p.on('pageerror', e => errors.push(e.message)));
     await context.route('**/*', async r => {
       if(new URL(r.request().url()).origin !== base) {
@@ -101,34 +133,37 @@ async function main() {
     // Hold the actual project-list read, then let it complete normally.
     let resume;
     const hold = new Promise(r => { resume=r; });
-    let entered;
-    const reached = new Promise(r => { entered=r; });
     const listRoute='**/api/projects?*';
-    const delay=async r => { entered(); await hold; await r.fallback(); };
+    const delay=async r => { await hold; await r.fallback(); };
     await p.route(listRoute,delay);
     await p.goto(base+'/',{waitUntil:'domcontentloaded'});
-    await reached;
-    await p.locator('#view[aria-busy=true]').waitFor();
+    await p.locator('meta[name=promaga-ui]').waitFor({state:'attached'});
+    const versionMarker=await p.locator('meta[name=promaga-ui]').getAttribute('content');
+    assert.match(versionMarker,/^vue@[0-9.]+;ant-design-vue@[0-9.]+$/);
+    assert.equal(await p.locator('#app').getAttribute('data-vue-version'),versionMarker.split(';')[0].slice(4));
+    await p.locator('.ant-spin-spinning,[aria-busy=true]').first().waitFor();
     resume();
     await text(p,'这里还没有项目。').waitFor();
     await p.unroute(listRoute,delay);
 
     const create = button(p,'创建项目');
-    const dialog=p.locator('dialog');
+    const dialog=p.getByRole('dialog');
     const close=async () => { await p.keyboard.press('Escape'); await dialog.waitFor({state:'hidden'}); };
     const save=async () => { await button(dialog,'保存').click(); };
     await create.click();
     await dialog.waitFor();
-    await focused(p,dialog.getByLabel('项目名称（必填）'));
+    await dialog.locator('.ant-form').waitFor();
+    await focused(p,dialog.locator('#project-edit-name'));
+    assert(await dialog.evaluate(n=>n.matches('.ant-modal,.ant-modal-wrap')||!!n.closest('.ant-modal')||!!n.querySelector('.ant-modal')));
     await close();
     await focused(p,create);
     await create.click();
-    await dialog.getByLabel('项目名称（必填）').fill('合成项目 · 交付工作台');
+    await dialog.locator('#project-edit-name').fill('合成项目 · 交付工作台');
     await save();
-    await p.locator('#dialog-error').waitFor();
-    await dialog.getByLabel('项目编号').fill('UX-DEMO');
-    await dialog.getByLabel('甲方',{exact:true}).fill('演示甲方');
-    await dialog.getByLabel('乙方',{exact:true}).fill('演示乙方');
+    await dialog.locator('.ant-form-item-explain-error,.ant-alert-error').first().waitFor();
+    await dialog.locator('#project-edit-code').fill('UX-DEMO');
+    await dialog.locator('#project-edit-party_a').fill('演示甲方');
+    await dialog.locator('#project-edit-party_b').fill('演示乙方');
     await save();
     await dialog.waitFor({state:'hidden'});
     await settleProject(p,'合成项目 · 交付工作台');
@@ -152,9 +187,8 @@ async function main() {
     await save();
     await dialog.waitFor({state:'hidden'});
     await text(p,'合成采集模块').waitFor();
-    await focused(p,p.getByRole('tab',exact('设备与服务')));
     const equipment=await ledger(p,'设备与服务');
-    const numerical=equipment.locator('tbody .ledger-num .ledger-cell');
+    const numerical=equipment.locator('tbody td').filter({hasText:/^(2|123\.45)$/});
     const amounts=await numerical.evaluateAll(ns=>ns.map(n=>[n.textContent.trim(),getComputedStyle(n).textAlign]));
     assert(amounts.some(([content])=>content==='2'));
     assert(amounts.some(([content])=>content.includes('123.45')));
@@ -196,9 +230,9 @@ async function main() {
     await text(p,'材料已保存。').waitFor();
     await text(p,'合成材料.txt').waitFor();
     await focused(p,button(p,'上传材料'));
-    await p.getByRole('searchbox',exact('搜索材料')).fill('不会存在的词');
+    await p.getByRole('tabpanel').getByLabel('搜索材料',{exact:true}).fill('不会存在的词');
     await p.getByText(/没有符合条件的材料/).waitFor();
-    await p.getByRole('searchbox',exact('搜索材料')).fill('');
+    await p.getByRole('tabpanel').getByLabel('搜索材料',{exact:true}).fill('');
     await text(p,'合成材料.txt').waitFor();
     const materialLedger=await ledger(p,'项目材料');
     assert(await materialLedger.getByRole('link',exact('下载')).isVisible());
@@ -218,18 +252,19 @@ async function main() {
       await dialog.locator('input[type=file]').setInputFiles(file);
       await button(dialog,'上传并识别').click();
       await text(p,'模板已存入本机库。').waitFor();
-      const row = name => p.locator('.binding').filter({ has:text(p,'{{'+name+'}}') });
-      await row('手写备注').getByLabel('绑定方式').selectOption('blank');
-      await row('授权签名').getByLabel('绑定方式').selectOption('signature');
+      await p.getByRole('dialog').waitFor({state:'hidden'});
+      const row = name => p.locator('.binding,[data-binding-row]').filter({ has:text(p,'{{'+name+'}}') });
+      await pick(p,row('手写备注'),'绑定方式','留空手写');
+      await pick(p,row('授权签名'),'绑定方式','PNG 签名图片');
       if(kind==='docx') {
-        await row('设备明细').getByLabel('来源分组').selectOption('equipment');
+        await pick(p,row('设备明细'),'来源分组','设备明细');
         await row('设备明细').getByLabel('条目序号').fill('1');
       }
       await button(p,'保存绑定').click();
       await text(p,'模板绑定已保存。').waitFor();
       await chooseTab(p,'直出与归档');
-      const fileInput=p.locator('input[type=file][name^="png-"]');
-      const confirm=p.locator('[name=signature_confirmed]');
+      const fileInput=p.getByRole('tabpanel').locator('input[type=file]');
+      const confirm=p.getByRole('tabpanel').getByRole('checkbox');
       await fileInput.setInputFiles({ name:'synthetic-pixel.png',mimeType:'image/png',buffer:PNG });
       await button(p,'生成并归档').click();
       await text(p,'请确认你有权使用选中的签名图片。').waitFor();
@@ -303,7 +338,7 @@ async function main() {
       await widthFits(p);
       const bounds=await dialog.boundingBox();
       assert(bounds && bounds.x>=0 && bounds.x+bounds.width<=width+.5);
-      const fields=dialog.locator('#dialog-fields');
+      const fields=dialog.locator('.ant-modal-body');
       assert(await fields.evaluate(n=>n.scrollHeight>n.clientHeight), 'long mobile form must scroll');
       await fields.evaluate(n=>{n.scrollTop=n.scrollHeight;});
       await button(dialog,'保存').waitFor();
@@ -314,9 +349,97 @@ async function main() {
       await focused(p,button(p,'编辑基础信息'));
     }
 
+    // Confirm each destructive action locally, protecting the exact row and archive.
+    await p.setViewportSize({width:1440,height:980});
+    await chooseTab(p,'设备与服务');
+    await button(p,'登记条目').click();
+    await dialog.getByLabel('名称（必填）').fill('保留合成服务');
+    await save();
+    await dialog.waitFor({state:'hidden'});
+    await text(p,'保留合成服务').waitFor();
+
+    const cases=[
+      {tab:'设备与服务',title:'移除设备或服务',row:'合成采集模块',width:1440,
+       match:r=>r.method()==='PUT' && /^\/api\/projects\/[^/]+$/.test(new URL(r.url()).pathname),
+       success:'条目已移除。',next:'保留合成服务'},
+      {tab:'待办',title:'移除待办',row:'演示交付核对',width:390,
+       match:r=>r.method()==='POST' && /^\/api\/projects\/[^/]+\/tasks\/[^/]+\/remove$/.test(new URL(r.url()).pathname),
+       success:'待办已移除。'},
+      {tab:'项目材料',title:'移除项目材料',row:'合成材料.txt',width:320,
+       match:r=>r.method()==='POST' && /^\/api\/materials\/[^/]+\/remove$/.test(new URL(r.url()).pathname),
+       success:'材料已移除。',transportFailure:true},
+    ];
+    for(const scenario of cases) {
+      await p.setViewportSize({width:scenario.width,height:844});
+      await chooseTab(p,scenario.tab);
+      const table=await ledger(p,scenario.tab);
+      const row=name=>table.getByRole('row').filter({has:text(p,name)});
+      const remove=button(row(scenario.row),'移除');
+      const confirmDialog=p.getByRole('dialog',exact(scenario.title));
+      const cancel=button(confirmDialog,'取消');
+      const confirm=button(confirmDialog,'确认移除');
+      let attempts=0,forwarded=0;
+      const monitor=async route=>{
+        if(!scenario.match(route.request())) return route.fallback();
+        attempts++;
+        if(scenario.transportFailure && attempts===1) return route.abort('failed');
+        forwarded++;
+        return route.fallback();
+      };
+      await p.route('**/api/**',monitor);
+      try {
+        await remove.focus();
+        await p.keyboard.press('Enter');
+        await confirmDialog.waitFor();
+        await text(confirmDialog,scenario.row).waitFor();
+        await focused(p,cancel);
+        await widthFits(p);
+        const box=await confirmDialog.boundingBox();
+        assert(box && box.x>=0 && box.x+box.width<=scenario.width+.5);
+        await close();
+        await focused(p,remove);
+        assert.equal(attempts,0,'Escape must not submit a deletion');
+        assert(await row(scenario.row).isVisible());
+
+        await remove.click();
+        await focused(p,cancel);
+        await p.keyboard.press('Enter');
+        await confirmDialog.waitFor({state:'hidden'});
+        await focused(p,remove);
+        assert.equal(attempts,0,'cancel is the default action, not confirm');
+
+        await remove.click();
+        await confirm.click();
+        if(scenario.transportFailure) {
+          const failure=confirmDialog.locator('.ledger-modal-error[role=alert]');
+          await failure.waitFor();
+          await focused(p,failure);
+          assert.equal(attempts,1);
+          assert.equal(forwarded,0,'blocked request must never reach the server');
+          // DOM behind the modal is inert: inspect the row by text, not its role.
+          assert.equal(await p.locator('#work-panel table tbody').getByText(scenario.row,{exact:true}).count(),1);
+          assert(await confirm.isEnabled(),'deliberate retry must be possible');
+          await confirm.click();
+        }
+        await confirmDialog.waitFor({state:'hidden'});
+        await text(p,scenario.success).waitFor();
+        await row(scenario.row).waitFor({state:'detached'});
+        assert.equal(attempts,scenario.transportFailure?2:1);
+        assert.equal(forwarded,1,'confirmed delete must send one request to the server');
+        if(scenario.next) await focused(p,button(row(scenario.next),'移除'));
+        else await focused(p,p.getByRole('tab',exact(scenario.tab)));
+      } finally { await p.unroute('**/api/**',monitor); }
+    }
+    for(const [href,bytes] of archived) {
+      const r=await fetch(base+href);
+      assert(r.ok);
+      assert.deepEqual(Buffer.from(await r.arrayBuffer()),bytes,'deletions must not change archived snapshots');
+    }
+
+    assert.deepEqual(await p.evaluate(()=>globalThis.__promagaCspViolations),[], 'unexpected Content-Security-Policy violations');
     assert.deepEqual(errors,[], 'unexpected browser errors');
     assert.deepEqual(external,[], 'attempted network traffic outside loopback app');
-    console.log('Promaga browser verified: 6 tabs and 4 semantic ledgers at 1440/390/320px, keyboard/focus, input validation, empty/loading/retry, material, tasks, DOCX/XLSX consent and archive.');
+    console.log('Promaga browser verified: real Ant Modal/Form/Select/Table and six tabs at 1440/390/320px, keyboard/focus, all three row delete confirmations and blocked-transport retry, input validation, empty/loading/retry, material, tasks, DOCX/XLSX consent and archive.');
   } finally {
     if(browser) await browser.close();
     if(server && server.exitCode===null && server.signalCode===null) {

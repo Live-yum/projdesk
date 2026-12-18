@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 from threading import BoundedSemaphore
 from urllib.parse import parse_qs, quote, urlsplit
@@ -17,11 +18,10 @@ from . import catalog as c
 from . import formats, listing, office_word, office_excel, tasks
 from .samples import make_sample
 
-STATIC = {
-    "/": ("index.html", "text/html; charset=utf-8"),
-    "/style.css": ("style.css", "text/css; charset=utf-8"),
-    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-}
+UI_ASSET = re.compile(r"/ui/assets/([A-Za-z0-9_-]+\.(js|css))\Z")
+UI_TYPES = {"js":"text/javascript; charset=utf-8", "css":"text/css; charset=utf-8"}
+DEFAULT_UI = Path(__file__).with_name("ui_dist")
+UI_NONCE_TOKEN = b"PROMAGA_STYLE_NONCE"
 OFFICE_MIME = {
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -43,6 +43,23 @@ class Data:
     content: bytes
     mime: str
     filename: str = ""
+    style_nonce: str = ""
+    cached_asset: bool = False
+    encoding: str = ""
+
+def supports_gzip(header):
+    for value in header.lower().split(","):
+        token, *parameters = map(str.strip, value.split(";"))
+        if token != "gzip":
+            continue
+        weight = next((x[2:] for x in parameters if x.startswith("q=")), "1")
+        try:
+            if 0 < float(weight) <= 1:
+                return True
+        except ValueError:
+            continue
+    return False
+
 
 def one(db, query, args, missing):
     row = db.execute(query, args).fetchone()
@@ -279,7 +296,7 @@ class HTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     def __init__(self, address, service, static=None):
         self.service = service
-        self.static = static or Path(__file__).with_name("static")
+        self.static = static or DEFAULT_UI
         super().__init__(address, Handler)
 
 class Handler(BaseHTTPRequestHandler):
@@ -296,11 +313,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type",response.mime)
         self.send_header("Content-Length",str(len(response.content)))
-        self.send_header("Cache-Control","no-store")
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable" if response.cached_asset else "no-store")
+        if response.cached_asset:
+            self.send_header("Vary", "Accept-Encoding")
+        if response.encoding:
+            self.send_header("Content-Encoding", response.encoding)
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("X-Frame-Options","DENY")
         self.send_header("Referrer-Policy","no-referrer")
-        self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")
+        style = "style-src 'self';"
+        if response.style_nonce:
+            # Ant Design Vue adds component styles with the ConfigProvider CSP nonce.
+            # Its layout requires style attributes; script sources remain unchanged.
+            style = f"style-src 'self' 'nonce-{response.style_nonce}'; style-src-attr 'unsafe-inline';"
+        self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'self'; {style} img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")
         if response.filename:
             self.send_header("Content-Disposition", "attachment; filename*=UTF-8''"+quote(response.filename,safe=""))
         self.end_headers()
@@ -338,9 +364,29 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Sec-Fetch-Site") == "cross-site" or origin and origin != f"http://{host}":
                 raise APIError(403,"不接受来自其他网站的请求。")
             route=url.path
-            if method=="GET" and route in STATIC:
-                name,mime=STATIC[route]
-                result=Data((self.server.static/name).read_bytes(),mime)
+            asset = UI_ASSET.fullmatch(route) if method == "GET" else None
+            if method == "GET" and route == "/":
+                try:
+                    html = (self.server.static / "index.html").read_bytes()
+                except FileNotFoundError as exc:
+                    raise APIError(503, "前端未构建。请在 web 目录运行 npm ci 和 npm run build，或用 --ui-dir 指定本地预构建目录。") from exc
+                if html.count(UI_NONCE_TOKEN) != 1:
+                    raise APIError(503, "前端构建不完整，请重新构建 Promaga。")
+                nonce = secrets.token_urlsafe(18)
+                result = Data(html.replace(UI_NONCE_TOKEN, nonce.encode("ascii")), "text/html; charset=utf-8", style_nonce=nonce)
+            elif asset:
+                name, ext = asset.groups()
+                local = self.server.static / "assets" / name
+                if local.is_symlink():
+                    raise APIError(404, "该前端文件不存在。")
+                packed = local.with_name(name + ".gz")
+                try:
+                    if supports_gzip(self.headers.get("Accept-Encoding", "")) and not packed.is_symlink() and packed.is_file():
+                        result = Data(packed.read_bytes(), UI_TYPES[ext], cached_asset=True, encoding="gzip")
+                    else:
+                        result = Data(local.read_bytes(), UI_TYPES[ext], cached_asset=True)
+                except FileNotFoundError as exc:
+                    raise APIError(404, "该前端文件不存在。") from exc
             else:
                 if len(url.query) > 4096:
                     raise APIError(400, "查询参数过长。")
@@ -375,6 +421,8 @@ def main():
     parser.add_argument("--host",default=os.environ.get("PROMAGA_HOST","127.0.0.1"), choices=("127.0.0.1","0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PROMAGA_PORT","8765")))
     parser.add_argument("--data", type=Path, default=Path(os.environ.get("PROMAGA_DATA","./data")))
+    parser.add_argument("--ui-dir", type=Path, default=Path(os.environ.get("PROMAGA_UI_DIR", str(DEFAULT_UI))),
+                        help="本地已构建的前端目录")
     parser.add_argument("--backup", type=Path, metavar="SQLITE_FILE", help="备份本地数据库到新文件")
     args=parser.parse_args()
     db=args.data/"promaga.sqlite3"
@@ -395,7 +443,7 @@ def main():
         print("Local database backup completed.")
         return
     c.initialize(db)
-    with HTTPServer((args.host,args.port),Service(db)) as httpd:
+    with HTTPServer((args.host,args.port),Service(db),args.ui_dir) as httpd:
         print(f"Promaga: http://127.0.0.1:{httpd.server_port}", flush=True)
         try:
             httpd.serve_forever()

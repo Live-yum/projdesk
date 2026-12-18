@@ -23,16 +23,31 @@
 
 总是把正文和实用控件放在装饰之前。可用宽度不足时让导航换行、行内详情重排，不靠缩小正文把桌面版塞进手机。主按钮不与危险操作共用表现；实际色对示例：主按钮白字 7.56:1，次级文字/纸面 6.97:1，焦点环/页面 7.18:1，输入边界/白底 4.19:1。它们不等同于全面的无障碍认证。API、SQLite 数据、文件名、模板版本、文档内容、授权和归档规则不在本轮改动范围。
 
+## 真实组件迁移
+
+以 [Ant Design Vue 4.2.6](https://github.com/vueComponent/ant-design-vue/releases/tag/4.2.6) 和 [Vue 3.5.47](https://github.com/vuejs/core/releases/tag/v3.5.47) 实现原有六页，保留上述纸面台账结构，而不套入组件库演示布局。
+
+| 组件 | 实际使用 |
+| --- | --- |
+| [Table](https://github.com/vueComponent/ant-design-vue/blob/4.2.6/components/table/index.en-US.md) | 设备服务、待办、项目材料、成品归档；窄屏将低优先列的**值**呈现在行内，不移除业务信息或操作。 |
+| [Form](https://github.com/vueComponent/ant-design-vue/blob/4.2.6/components/form/index.en-US.md)、Input、InputNumber、Select | 项目编辑、待办设备、过滤、字段绑定和生成表单；文件选择继续用真正的文件控件。 |
+| [Modal](https://github.com/vueComponent/ant-design-vue/blob/4.2.6/components/modal/index.en-US.md) | 新增/编辑、材料模板上传及移除确认；阻止编辑时误点遮罩触发关闭，取消和提交后回到可操作位置。 |
+| [Empty](https://github.com/vueComponent/ant-design-vue/blob/4.2.6/components/empty/index.en-US.md)、[Alert](https://github.com/vueComponent/ant-design-vue/blob/4.2.6/components/alert/index.en-US.md)、Button | 清楚区分无记录、读取失败和操作结果；标明行内操作及危险确认。 |
+
+保留语义页签的键盘顺序，未引入远端字体、CDN、外部 UI 数据或 Node 服务。除客户端资产静态托管，SQLite 数据、API、业务规则、模板版本、办公室文档内容、逐次签名授权和归档未变。初次进入台账或 Office 分支才加载对应的本地组件资源。模板较长时每页只挂载 12 个标记，整份草稿不丢；保存跨页生效，出错时跳到首错所在页。
+
 ## 可复测验收
 
 ```sh
 python -m unittest discover -s tests -v
-# Chromium 和 Playwright 仅用于开发验收，不是 Promaga 的依赖；
-# 测试工具首次下载完成后，从本机端口运行，浏览器拒绝外部请求。
-npm install --no-save --no-package-lock playwright@1.66.0
-npx playwright install chromium
+(cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run build && node check-build.mjs)
+(cd web && npm exec -- playwright install chromium)
 node scripts/verify_workbench_ui.cjs
-MAX_BINDING_OPTIONS=1000 node scripts/bench_template_binding.cjs
+node scripts/bench_template_binding.cjs
 ```
 
-浏览器回归覆盖 1440、390、320 px，语义表头和关键行内动作，弹窗、键盘、焦点、空/加载/失败和重试；以生成的合成 Word/Excel 和合成 PNG 验证授权、留空和旧归档字节不变。绑定基准继续使用结构上限，不把不同机器的耗时写成门槛。浏览器回归不替代屏幕阅读器、手机真机或 Microsoft Office/WPS 排版验收。
+Chromium 回归从本地 HTTP 启动真实 bundle，阻止外部请求，核对三种宽度、键盘回焦、四张业务表、表单与重试、实际 DOCX/XLSX 两格式生成及旧成品校验。浏览器模拟窄屏不替代手机真机、屏幕阅读器、Safari 或 Microsoft Office/WPS 的验收。
+
+### 前端成本
+
+对照 `b64fe32` 原生界面，同一台 Linux/Chromium 160、本机 HTTP、同一份合成 SQLite，每臂新浏览器上下文、每轮按 A→B→B→A 共 12 次。基础页两份 JS/CSS 实际响应体从 48,555 字节到约 183,000 字节（新版 gzip）；两轮从导航到项目标题可见、字体就绪和两个帧的中位数，旧版为约 110–115 ms，新版约 202–204 ms。该指标描述特定的合成短测，不等于生产延迟或文档生成速度。总 bundle 约 842 KiB 原始、266 KiB gzip；超过此前原生实现，换取真正的 Ant 组件。体积和绑定结构有自动化门槛，时间报告不设固定值。

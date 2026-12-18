@@ -1,6 +1,8 @@
 # 重点工作流与性能复测
 
-## 为什么先做查找和待办
+## 为什么先改查找（历史取舍）
+
+曾验证单项目的到期清单。新版界面不加载或显示待办，已有记录及原 API 仍可保留，下面的早期选择仅作历史背景。
 
 - [OpenProject 项目列表](https://www.openproject.org/docs/user-guide/projects/project-lists/) 示范搜索、筛选与排序；其[工作包列表配置](https://www.openproject.org/docs/user-guide/work-packages/work-package-table-configuration/)提供附件文件名筛选。[Trello 看板筛选](https://support.atlassian.com/trello/docs/filtering-for-cards-on-a-board/)则把关键词、状态和标签放在同一个查找入口。Promaga 先服务找项目、找甲乙方材料、找之前发过的 Word/Excel，而不是复制大型项目管理视图。
 - [Vikunja 过滤器](https://vikunja.io/help/filters/)的逾期和接下来七天，与资料移交、设备到货和验收最贴合。因此只加入标题、归属、截止日期、完成状态及备注，不引入人员帐号、通知、审批或甘特图。

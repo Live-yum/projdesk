@@ -41,7 +41,33 @@ const templates = ref([]);
 const libraryLoading = ref(false);
 const libraryError = ref('');
 const selected = computed(() => templates.value.find(t => t.id === props.templateId) ?? templates.value[0]);
-const templateOptions = computed(() => templates.value.map(t => ({ value: t.id, label: t.name + ' · ' + kindTitle(t.kind) })));
+const templateOptions = computed(() => {
+  const byName = new Map();
+  for (const t of templates.value) {
+    if (!byName.has(t.name)) byName.set(t.name, []);
+    byName.get(t.name).push(t.id);
+  }
+  return templates.value.map(t => {
+    const ids = byName.get(t.name);
+    let suffixLength = 8;
+    while (suffixLength < t.id.length && ids.some(id => id !== t.id && id.slice(-suffixLength) === t.id.slice(-suffixLength))) suffixLength++;
+    const suffix = ids.length > 1 ? ' · ' + t.id.slice(-suffixLength) : '';
+    return { value: t.id, label: t.name + ' · ' + kindTitle(t.kind) + suffix };
+  });
+});
+const generationTemplateId = ref();
+const generationTemplate = computed(() => templates.value.find(t => t.id === generationTemplateId.value));
+function chooseGenerationTemplate(id) {
+  if (generating.value || !templates.value.some(t => t.id === id)) return;
+  generationTemplateId.value = id;
+  setTemplate(id);
+}
+function generateFromSelected() {
+  const t = selected.value;
+  if (!t) return;
+  chooseGenerationTemplate(t.id);
+  emit('change-tab', 'outputs');
+}
 const draft = ref([]);
 const bindingPage = ref(1);
 const visibleMarkers = computed(() => {
@@ -57,7 +83,24 @@ let alive = true;
 const uploadOpen = ref(false);
 const uploading = ref(false);
 const uploadError = ref('');
-const uploadFile = ref(null);
+const uploadLimit = 10;
+const uploadQueue = ref([]);
+const uploadRan = ref(false);
+const uploadStatus = {
+  pending: '等待上传', uploading: '上传中', succeeded: '已导入', failed: '失败', uncertain: '结果未确认',
+};
+const retryItems = computed(() => uploadQueue.value.filter(item => ['pending', 'failed'].includes(item.status)));
+const uploadCounts = computed(() => {
+  const counts = { succeeded: 0, failed: 0, uncertain: 0 };
+  for (const item of uploadQueue.value) if (Object.hasOwn(counts, item.status)) counts[item.status]++;
+  return counts;
+});
+const uploadSummary = computed(() => {
+  const counts = uploadCounts.value;
+  const parts = ['已导入 ' + counts.succeeded + ' 份', '失败 ' + counts.failed + ' 份'];
+  if (counts.uncertain) parts.push('结果未确认 ' + counts.uncertain + ' 份');
+  return parts.join('，') + '。';
+});
 const fileInput = ref(null);
 const uploadToggle = ref(null);
 let uploadProject;
@@ -66,7 +109,8 @@ const openUpload = () => {
   uploadProject = props.project.id;
   uploadSequence++;
   uploadError.value = '';
-  uploadFile.value = null;
+  uploadQueue.value = [];
+  uploadRan.value = false;
   uploadOpen.value = true;
 };
 watch(uploadOpen, async open => {
@@ -76,6 +120,13 @@ watch(uploadOpen, async open => {
 }, { flush: 'post' });
 function restoreUploadFocus() {
   nextTick(() => uploadToggle.value?.$el?.focus());
+}
+function replaceFailedSingle() {
+  if (uploading.value || uploadQueue.value.length !== 1 || uploadQueue.value[0].status !== 'failed') return;
+  uploadQueue.value = [];
+  uploadRan.value = false;
+  uploadError.value = '';
+  nextTick(() => fileInput.value?.focus());
 }
 function cancelUpload() {
   if (!uploading.value) uploadOpen.value = false;
@@ -98,8 +149,8 @@ const counts = computed(() => {
   return values;
 });
 const bindingFor = (template, key) => template?.bindings && Object.hasOwn(template.bindings, key) ? template.bindings[key] : undefined;
-const missing = computed(() => (selected.value?.markers || []).filter(m => !bindingFor(selected.value, m.key)).map(m => m.key));
-const signatureKeys = computed(() => Object.entries(selected.value?.bindings || {})
+const missing = computed(() => (generationTemplate.value?.markers || []).filter(m => !bindingFor(generationTemplate.value, m.key)).map(m => m.key));
+const signatureKeys = computed(() => Object.entries(generationTemplate.value?.bindings || {})
   .filter(([, b]) => b.kind === 'signature').map(([k]) => k));
 
 function setTemplate(id) {
@@ -151,22 +202,84 @@ watch(selected, (t, previous) => {
   bindError.value = '';
 }, { immediate: true });
 
+function pickUploadFiles(event) {
+  const list = Array.from(event.target.files || []);
+  // Remember the explicit selection outside the file input; retry acts on queue status,
+  // and selecting the same name later is possible even after a rejected selection.
+  event.target.value = '';
+  if (!list.length) return;
+  uploadError.value = '';
+  if (list.length > uploadLimit) {
+    uploadError.value = '每次最多选择 ' + uploadLimit + ' 份模板。请重新选择文件。';
+    return;
+  }
+  if (uploadRan.value) {
+    uploadError.value = '请先完成当前批次，再打开模板上传以选择新文件。';
+    return;
+  }
+  uploadQueue.value = list.map((file, index) => ({
+    file, name: file.name, key: index + 1, status: 'pending', detail: '',
+  }));
+}
+async function uploadTemplate(file) {
+  const body = { name: file.name, data: await encodeFile(file) };
+  let response;
+  try {
+    response = await fetch('/api/templates', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Promaga': '1' },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    // A lost reply cannot prove a create didn't commit. Never replay it automatically.
+    throw Object.assign(Error('连接中断。请先在模板库确认是否已导入，不自动重试这一份。'), { uncertain: true });
+  }
+  const json = await response.json().catch(() => null);
+  if (!response.ok && response.status >= 400 && response.status < 500 && typeof json?.error === 'string') throw Error(json.error);
+  if (!response.ok || !json?.template?.id) {
+    throw Object.assign(Error('服务未确认上传结果。请先在模板库核对，不自动重试这一份。'), { uncertain: true });
+  }
+  return json.template;
+}
 async function submitUpload() {
   if (uploading.value) return;
+  if (!retryItems.value.length) {
+    if (!uploadRan.value) uploadError.value = '请选择至少一份模板。';
+    return;
+  }
   const sequence = uploadSequence;
+  const batch = retryItems.value.slice();
+  const single = uploadQueue.value.length === 1;
+  let selectedUpload;
   uploading.value = true;
+  uploadRan.value = true;
   uploadError.value = '';
   try {
-    const file = checkedFile(uploadFile.value, 12);
-    if (!/\.(?:docx|xlsx)$/i.test(file.name)) throw Error('只支持 .docx 和 .xlsx 模板。');
-    const { template } = await api('/api/templates', { name: file.name, data: await encodeFile(file) });
-    if (!alive || sequence !== uploadSequence) return;
-    replaceTemplate(template);
-    setTemplate(template.id);
-    uploadOpen.value = false;
-    emit('notice', { message: '模板已存入本机库。' });
-  } catch (e) {
-    if (alive && sequence === uploadSequence) uploadError.value = e.message;
+    for (const item of batch) {
+      if (!alive || sequence !== uploadSequence || props.project.id !== uploadProject || props.tab !== 'templates') return;
+      item.status = 'uploading';
+      item.detail = '';
+      try {
+        const file = checkedFile(item.file, 12);
+        if (!/\.(?:docx|xlsx)$/i.test(file.name)) throw Error('只支持 .docx 和 .xlsx 模板。');
+        const template = await uploadTemplate(file);
+        if (!alive || sequence !== uploadSequence) return;
+        item.status = 'succeeded';
+        item.file = null;
+        replaceTemplate(template);
+        selectedUpload ??= template;
+      } catch (e) {
+        item.status = e?.uncertain ? 'uncertain' : 'failed';
+        item.detail = e.message;
+        if (e?.uncertain) item.file = null;
+      }
+    }
+    if (!alive || sequence !== uploadSequence || props.project.id !== uploadProject || props.tab !== 'templates') return;
+    if (selectedUpload) setTemplate(selectedUpload.id);
+    if (single && selectedUpload) {
+      uploadOpen.value = false;
+      emit('notice', { message: '模板已存入本机库。' });
+    }
   } finally {
     uploading.value = false;
   }
@@ -178,7 +291,7 @@ function markerRef(key, control, component) {
 }
 async function saveBindings() {
   const t = selected.value;
-  if (!t || saving.value) return;
+  if (!t || saving.value || libraryLoading.value) return;
   bindError.value = '';
   const all = [];
   let first;
@@ -228,16 +341,25 @@ const generationError = ref('');
 const signatureConsent = ref(false);
 const files = ref(Object.create(null));
 const inputVersion = ref(0);
-const generateProjectKey = computed(() => props.project.id + '/' + (selected.value?.id || '') + '/' + (selected.value?.revision || 0));
+const generateProjectKey = computed(() => props.project.id + '/' + (generationTemplate.value?.id || '') + '/' + (generationTemplate.value?.revision || 0));
+const directOutput = ref(null);
+const directDownload = ref(null);
+const currentDirectOutput = computed(() => directOutput.value?.scope === generateProjectKey.value && props.tab === 'outputs' ? directOutput.value : null);
+let generationTurn = 0;
 function resetSignatures() {
   signatureConsent.value = false;
   files.value = Object.create(null);
   inputVersion.value++;
 }
 watch([generateProjectKey, () => props.tab], () => {
+  generationTurn++;
   resetSignatures();
   generationError.value = '';
-});
+  directOutput.value = null;
+}, { flush: 'sync' });
+watch(() => props.project.id, () => {
+  generationTemplateId.value = undefined;
+}, { flush: 'sync' });
 
 const archiveRows = ref([]);
 const archiveTotal = ref(0);
@@ -310,12 +432,16 @@ watch([() => props.project.id, () => props.tab], () => {
   void loadArchive(1);
 }, { immediate: true });
 
-async function generate() {
-  const template = selected.value;
-  if (!template || missing.value.length || generating.value) return;
+async function generate(event) {
+  const template = generationTemplate.value;
+  if (!template || missing.value.length || generating.value || libraryLoading.value || libraryError.value) return;
   const projectId = props.project.id;
   const scope = generateProjectKey.value;
+  const turn = ++generationTurn;
+  const initiator = event?.submitter || document.activeElement;
+  const current = () => alive && props.tab === 'outputs' && turn === generationTurn && scope === generateProjectKey.value;
   generationError.value = '';
+  directOutput.value = null;
   generating.value = true;
   try {
     const entries = [];
@@ -330,17 +456,24 @@ async function generate() {
     if (entries.length && !consent) throw Error('请确认你有权使用选中的签名图片。');
     const signatures = Object.fromEntries(await Promise.all(entries.map(async ([k, file]) =>
       [k, { name: file.name, data: await encodeFile(file) }])));
+    if (!current()) return;
     const { output } = await api('/api/projects/' + pathPart(projectId) + '/generate', {
       template_id: template.id, signatures, signature_confirmed: consent,
     });
-    if (!alive || props.tab !== 'outputs' || scope !== generateProjectKey.value) return;
+    if (!current()) return;
     resetSignatures();
+    if (!/^[a-f0-9]{32}$/.test(output?.id || '') || typeof output?.name !== 'string' || !output.name ||
+        output.kind !== template.kind) throw Error('系统没有返回可确认的文件。请在生成记录中核对，勿立即重复生成。');
+    directOutput.value = { scope, id: output.id, name: output.name, projectName: props.project.name,
+      templateLabel: templateOptions.value.find(t => t.value === template.id)?.label || template.name };
     emit('notice', { message: '文件已生成并归档：' + output.name });
-    await loadArchive(1);
+    void loadArchive(1);
     await nextTick();
-    if (alive && scope === generateProjectKey.value) document.getElementById('download-' + output.id)?.focus();
+    if (current() && (document.activeElement === initiator || document.activeElement === document.body)) {
+      directDownload.value?.$el?.focus();
+    }
   } catch (e) {
-    if (alive && props.tab === 'outputs' && scope === generateProjectKey.value) generationError.value = e.message;
+    if (current()) generationError.value = e.message;
   } finally {
     generating.value = false;
   }
@@ -364,7 +497,7 @@ onBeforeUnmount(() => {
       <section class="office-section" aria-labelledby="library-title">
         <header class="office-toolbar">
           <div><h2 id="library-title">模板库</h2><p class="office-note">在多个项目中复用同一份模板和绑定。</p></div>
-          <Button ref="uploadToggle" :type="selected?.markers?.length ? 'default' : 'primary'" @click="openUpload">上传模板</Button>
+          <Button ref="uploadToggle" :type="selected?.markers?.length ? 'default' : 'primary'" :disabled="libraryLoading || saving" @click="openUpload">上传模板</Button>
         </header>
         <div class="office-links">
           <Button type="link" href="/api/samples/docx">下载 Word 示例</Button>
@@ -446,6 +579,8 @@ onBeforeUnmount(() => {
             <Pagination v-if="draft.length > bindingsPerPage" v-model:current="bindingPage"
               :page-size="bindingsPerPage" :total="draft.length" :show-size-changer="false"
               :show-less-items="true" :disabled="saving" size="small" aria-label="模板标记分页" />
+            <Button v-if="selected.markers.every(marker => bindingFor(selected, marker.key))" type="default"
+              :disabled="saving || generating || libraryLoading || !!libraryError" @click="generateFromSelected">用此模板直出</Button>
             <Button type="primary" html-type="submit" :loading="saving">保存绑定</Button>
           </div>
         </Form>
@@ -457,16 +592,17 @@ onBeforeUnmount(() => {
         <header class="office-toolbar"><h2 id="generate-title">从项目直出</h2></header>
         <p class="office-note">以后修改项目信息、模板或绑定，不会改变已归档的成品。</p>
         <p v-if="libraryLoading" role="status" class="office-note">正在读取模板…</p>
-        <div v-else-if="!selected && !libraryError" class="office-no-template">
+        <div v-else-if="!templates.length && !libraryError" class="office-no-template">
           <Empty description="请先在模板与绑定页上传模板。" />
           <Button @click="emit('change-tab', 'templates')">前往模板与绑定</Button>
         </div>
-        <Form v-else-if="selected" layout="vertical" class="office-generate" @submit="generate">
+        <Form v-else-if="templates.length" layout="vertical" class="office-generate" @submit="generate">
           <FormItem label="选择模板" html-for="generate-template-select">
-            <Select id="generate-template-select" aria-label="选择模板" :value="selected.id" :options="templateOptions"
-              :disabled="generating" :virtual="false" @change="switchTemplate" />
+            <Select id="generate-template-select" aria-label="选择模板" :value="generationTemplateId" :options="templateOptions" placeholder="请选择要生成的模板"
+              :disabled="generating || !!libraryError" :virtual="false" @change="chooseGenerationTemplate" />
           </FormItem>
-          <Alert v-if="missing.length" type="warning" show-icon message="模板绑定未完成" :description="'尚未配置：' + missing.join('、')">
+          <p v-if="!generationTemplate" class="office-note">请选择一份模板，确认后生成当前项目的文件。</p>
+          <Alert v-else-if="missing.length" type="warning" show-icon message="模板绑定未完成" :description="'尚未配置：' + missing.join('、')">
             <template #action><Button @click="emit('change-tab', 'templates')">前往设置绑定</Button></template>
           </Alert>
           <template v-else>
@@ -488,6 +624,12 @@ onBeforeUnmount(() => {
             <Button type="primary" html-type="submit" :loading="generating">生成并归档</Button>
           </template>
         </Form>
+        <section v-if="currentDirectOutput" class="office-result" data-testid="direct-output" aria-labelledby="direct-output-title">
+          <h3 id="direct-output-title">本次生成的文件</h3>
+          <p class="office-wrap">{{ currentDirectOutput.name }}</p>
+          <p class="office-note">项目：{{ currentDirectOutput.projectName }} · 模板：{{ currentDirectOutput.templateLabel }}</p>
+          <Button ref="directDownload" type="primary" :href="'/api/outputs/' + pathPart(currentDirectOutput.id) + '/download'">下载本次生成文件</Button>
+        </section>
       </section>
 
       <section class="office-section" aria-labelledby="archive-title" :aria-busy="loadingArchive">
@@ -537,17 +679,30 @@ onBeforeUnmount(() => {
     </template>
 
     <Modal transition-name="" mask-transition-name="" v-model:open="uploadOpen" title="上传 Word 或 Excel 模板" :mask-closable="false" :keyboard="!uploading"
-      :closable="!uploading" :footer="null" :destroy-on-close="true" @cancel="cancelUpload" :after-close="restoreUploadFocus">
+      :closable="!uploading" :footer="null" :width="560" :destroy-on-close="true" @cancel="cancelUpload" :after-close="restoreUploadFocus">
       <Form layout="vertical" @submit="submitUpload">
-        <FormItem label="模板文件（必填）" html-for="template-file" extra="支持 .docx 或 .xlsx，每份最多 12 MiB。">
-          <input id="template-file" ref="fileInput" name="file" type="file" accept=".docx,.xlsx" :disabled="uploading"
-            @change="uploadFile = $event.target.files[0]" />
+        <FormItem label="模板文件（必填）" html-for="template-file" :extra="'支持 .docx 或 .xlsx，可多选；每次最多 ' + uploadLimit + ' 份，每份最多 12 MiB。'">
+          <input id="template-file" ref="fileInput" name="file" type="file" accept=".docx,.xlsx" multiple :disabled="uploading || uploadRan"
+            @change="pickUploadFiles" />
         </FormItem>
         <p class="office-note">在 Word 的文字位置或 Excel 的文字单元格写 <code v-text="'{{项目名称}}'" />，上传后绑定项目字段。</p>
         <Alert v-if="uploadError" class="office-alert" type="error" show-icon role="alert" :message="uploadError" />
+        <div v-if="uploadQueue.length" class="office-upload-list" aria-label="本次选中的模板">
+          <p v-if="uploadRan && !uploading" role="status">{{ uploadSummary }}</p>
+          <ul>
+            <li v-for="item in uploadQueue" :key="item.key" data-testid="template-upload-result" :data-status="item.status">
+              <div class="office-upload-row"><span class="office-wrap">{{ item.name }}</span><span>{{ uploadStatus[item.status] }}</span></div>
+              <p v-if="item.detail" class="office-note">{{ item.detail }}</p>
+            </li>
+          </ul>
+        </div>
         <div class="office-modal-actions">
-          <Button :disabled="uploading" @click="cancelUpload">取消</Button>
-          <Button type="primary" html-type="submit" :loading="uploading">上传并识别</Button>
+          <Button :disabled="uploading" @click="cancelUpload">{{ uploadRan ? '完成' : '取消' }}</Button>
+          <Button v-if="!uploading && uploadQueue.length === 1 && uploadQueue[0].status === 'failed'"
+            @click="replaceFailedSingle">重新选择</Button>
+          <Button v-if="!uploadRan || uploading || retryItems.length" type="primary" html-type="submit" :loading="uploading">
+            {{ uploadRan && !uploading ? '重试失败项' : '上传并识别' }}
+          </Button>
         </div>
       </Form>
     </Modal>
@@ -582,6 +737,13 @@ onBeforeUnmount(() => {
 .office-pagination { margin-top: 10px; }
 .office-pagination [role='status'] { margin-inline-end: auto; }
 .office-modal-actions { margin-top: 15px; justify-content: end; }
+.office-upload-list { margin-top: 12px; }
+.office-upload-list ul { list-style: none; margin-block: 6px; padding: 0; max-height: min(39vh, 320px); overflow: auto; }
+.office-upload-list li { padding: 6px 0; border-bottom: 1px solid var(--line, #d5dcd9); }
+.office-upload-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.office-result { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--line, #d5dcd9); border-left: 3px solid var(--accent, #116653); }
+.office-result h3 { margin-block: 0 4px; }
+.office-result p { margin-block: 0 8px; }
 input[type='file'] { display: block; max-width: 100%; width: 100%; }
 :deep(.ant-table-cell) { overflow-wrap: anywhere; vertical-align: top; }
 @media (max-width: 760px) {

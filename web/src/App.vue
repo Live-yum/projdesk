@@ -1,6 +1,6 @@
 <script setup>
 import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { Alert, Button, ConfigProvider, Form, FormItem, Input, Modal, Select, Spin } from 'ant-design-vue'
+import { Alert, Button, ConfigProvider, Drawer, Form, FormItem, Input, Modal, Select, Spin } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
 import { api, baseFields, statusLabels, tabLabels } from './shared.js'
 import './shell.css'
@@ -59,6 +59,61 @@ const draft = ref({})
 const custom = ref([])
 const focusCustom = ref(false)
 let editorOwner, nextCustomId = 0
+const narrowViewport = matchMedia('(max-width: 820px)')
+const compactIndex = ref(narrowViewport.matches)
+const indexOpen = ref(false)
+let indexCloseAction = 'trigger'
+
+function showIndex() {
+  indexCloseAction = 'trigger'
+  indexOpen.value = true
+}
+function hideIndex(action='trigger') {
+  indexCloseAction = action
+  indexOpen.value = false
+}
+function afterIndexChange(open) {
+  if (open && indexOpen.value) {
+    document.getElementById('filter')?.focus({preventScroll:true})
+  } else if (!open && !indexOpen.value && compactIndex.value) {
+    const action=indexCloseAction
+    indexCloseAction='trigger'
+    if (action==='create') {
+      document.getElementById('project-index-trigger')?.focus({preventScroll:true})
+      editProject(null)
+    } else if (action==='selected') {
+      document.getElementById('tab-'+tab.value)?.focus({preventScroll:true})
+    } else {
+      document.getElementById('project-index-trigger')?.focus({preventScroll:true})
+    }
+  }
+}
+function keepIndexFocus(event) {
+  if (!indexOpen.value || event.key!=='Tab') return
+  const drawer=document.querySelector('.project-index-drawer')
+  const focusable=[...drawer?.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex="0"]')||[]]
+    .filter(element => element.getClientRects().length && element.tabIndex >= 0)
+  const first=focusable[0], last=focusable.at(-1), active=document.activeElement
+  if (event.shiftKey && (!drawer?.contains(active) || active===first)) {
+    if (last) { event.preventDefault(); last.focus() }
+  } else if (!event.shiftKey && (!drawer?.contains(active) || active===last)) {
+    if (first) { event.preventDefault(); first.focus() }
+  }
+}
+function onViewportChange(event) {
+  const indexHadFocus=document.getElementById('project-index')?.contains(document.activeElement)
+  compactIndex.value=event.matches
+  hideIndex()
+  if(indexHadFocus) void nextTick(() => document.getElementById(event.matches?'project-index-trigger':'filter')?.focus({preventScroll:true}))
+}
+async function selectProject(id) {
+  if (await loadProject(id) && compactIndex.value && indexOpen.value) hideIndex('selected')
+}
+function createFromIndex() {
+  if (compactIndex.value) hideIndex('create')
+  else editProject(null)
+}
+
 
 function notice(message, error=false) {
   if (typeof message === 'object' && message) ({message,error=false} = message)
@@ -109,6 +164,7 @@ async function loadProject(id,{keepTab=false}={}) {
     if (ctl !== detailController) return
     project.value = data.project
     if (!keepTab) tab.value = 'project'
+    return true
   } catch (e) {
     if (ctl === detailController && e.name !== 'AbortError') notice(errText(e),true)
   } finally {
@@ -195,32 +251,46 @@ async function submitEditor() {
   await saveProject()
 }
 onMounted(async () => {
+  narrowViewport.addEventListener('change',onViewportChange)
+  document.addEventListener('keydown',keepIndexFocus,true)
   try {
     await loadList()
     if (!project.value && results.value[0]) await loadProject(results.value[0].id)
   } finally { booting.value=false }
 })
-onBeforeUnmount(() => { clearTimeout(timer);listController?.abort();detailController?.abort() })
+onBeforeUnmount(() => { clearTimeout(timer);listController?.abort();detailController?.abort();narrowViewport.removeEventListener('change',onViewportChange);document.removeEventListener('keydown',keepIndexFocus,true) })
 </script>
 
 <template>
   <ConfigProvider :theme="antTheme" :locale="zhCN" :auto-insert-space-in-button="false" :csp="{ nonce }">
-    <a class="skip" href="#main">跳至主要内容</a>
-    <header class="mast">
+    <a class="skip" href="#main" :inert="indexOpen">跳至主要内容</a>
+    <header class="mast" :inert="indexOpen">
       <div class="mast-inner">
         <div class="brand"><b>Promaga</b><span>项目资料台</span></div>
-        <span class="local-label">本机离线工作区</span>
+        <span v-if="!compactIndex" class="local-label">本机离线工作区</span>
+        <Button v-else id="project-index-trigger" aria-haspopup="dialog" :aria-expanded="indexOpen" @click="showIndex">项目索引</Button>
       </div>
     </header>
     <div class="layout">
-      <aside aria-label="项目列表">
-        <div class="aside-head"><h2>项目索引</h2><Button id="new-project" @click="editProject(null)">新建</Button></div>
+      <component :is="compactIndex ? Drawer : 'aside'" v-bind="compactIndex ? {
+          open:indexOpen, placement:'left', closable:false, width:'min(340px, 100vw)',
+          rootClassName:'project-index-drawer', onClose: () => hideIndex(), onAfterOpenChange:afterIndexChange,
+        } : { 'aria-label':'项目列表', class:'workspace-index' }">
+        <div id="project-index" :role="compactIndex ? 'dialog' : undefined"
+             :aria-modal="compactIndex ? 'true' : undefined" :aria-labelledby="compactIndex ? 'project-index-heading' : undefined">
+        <div class="aside-head">
+          <h2 id="project-index-heading">项目索引</h2>
+          <div class="project-index-actions">
+            <Button id="new-project" @click="createFromIndex">新建</Button>
+            <Button v-if="compactIndex" type="text" aria-label="关闭项目索引" @click="hideIndex()">关闭</Button>
+          </div>
+        </div>
         <div class="collection-filters project-filters">
           <label class="field" for="filter"><span>搜索项目</span><Input id="filter" v-model:value="search" type="search" :maxlength="120" placeholder="名称、编号、甲乙方或客户" /></label>
           <div class="field"><label for="project-status">项目状态</label><Select id="project-status" v-model:value="statusFilter" :options="filterChoices" /></div>
         </div>
         <nav id="projects" aria-label="项目" :aria-busy="listBusy">
-          <button v-for="p in results" :key="p.id" class="project-link" :data-project="p.id" type="button" :aria-current="String(project?.id===p.id)" @click="loadProject(p.id)">
+          <button v-for="p in results" :key="p.id" class="project-link" :data-project="p.id" type="button" :aria-current="String(project?.id===p.id)" @click="selectProject(p.id)">
             <span class="project-name">{{ p.name }}</span>
             <small>{{ projectLabel(p) }}</small>
           </button>
@@ -234,13 +304,14 @@ onBeforeUnmount(() => { clearTimeout(timer);listController?.abort();detailContro
             <Button size="small" :disabled="listBusy || pager.page>=pages" @click="loadList(pager.page+1)">下一页</Button>
           </template>
         </div>
-      </aside>
-      <main id="main" tabindex="-1" :aria-busy="detailBusy || booting">
+        </div>
+      </component>
+      <main id="main" tabindex="-1" :inert="indexOpen" :aria-busy="detailBusy || booting">
         <Alert v-if="noticeState" class="workspace-message" :type="noticeState.error?'error':'success'" :message="noticeState.message" show-icon role="status" aria-live="polite" />
         <div v-if="booting" class="initial-loading" role="status"><Spin size="small" /> 正在读取项目…</div>
         <section v-else-if="!project" class="empty-stage">
           <h1>项目资料与模板直出</h1>
-          <p>每个项目集中保存设备、服务、待办和材料。用自己的 Word 或 Excel 模板生成归档文件。</p>
+          <p>每个项目集中保存设备、服务和材料。用自己的 Word 或 Excel 模板生成归档文件。</p>
           <Button type="primary" @click="editProject(null)">创建项目</Button>
         </section>
         <template v-else>

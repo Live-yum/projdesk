@@ -2,7 +2,7 @@ export const baseFields = [['name','项目名称'],['code','项目编号'],['sta
 export const statusLabels = { planning:'筹备中', active:'进行中', done:'已完成', on_hold:'暂停' }
 export const parties = { party_a:'甲方', party_b:'乙方', internal:'内部' }
 export const itemType = { equipment:'设备', service:'服务' }
-export const tabLabels = { project:'基础信息', items:'设备与服务', tasks:'待办', materials:'项目材料', templates:'模板与绑定', outputs:'直出与归档' }
+export const tabLabels = { project:'基础信息', items:'设备与服务', materials:'项目材料', templates:'模板与绑定', outputs:'直出与归档' }
 export const kindTitle = kind => kind === 'docx' ? 'Word · DOCX' : 'Excel · XLSX'
 export const idPath = value => encodeURIComponent(value)
 export const projectPayload = project => Object.fromEntries([
@@ -22,10 +22,6 @@ export async function api(path, data, method = 'POST', signal) {
   const json = await response.json().catch(() => null)
   if (!response.ok || !json) throw Error(json?.error || '读取失败，请确认本机服务正在运行。')
   return json
-}
-
-export function today(date = new Date()) {
-  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(x => String(x).padStart(2, '0')).join('-')
 }
 
 export function formatDate(value) {

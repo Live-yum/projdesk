@@ -6,20 +6,18 @@ const viewFilters = new Map()
 <script setup>
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { Button, Form, Input, Modal, Select, Table } from 'ant-design-vue'
-import { api, parties, itemType, today, encodeFile, checkedFile, projectPayload } from './shared.js'
+import { api, parties, itemType, encodeFile, checkedFile, projectPayload } from './shared.js'
 
 const props = defineProps({ project: {type: Object, required: true}, tab: {type: String, required: true} })
 const emit = defineEmits(['reload-project', 'notice'])
-const headings = { items:'设备与服务明细', tasks:'项目待办', materials:'项目材料' }
+const headings = { items:'设备与服务明细', materials:'项目材料' }
 const heading = computed(() => headings[props.tab])
-const actionLabel = { items:'登记条目', tasks:'新建待办', materials:'上传材料' }
+const actionLabel = { items:'登记条目', materials:'上传材料' }
 const typeOptions = Object.entries(itemType).map(([value,label]) => ({value,label}))
 const partyOptions = Object.entries(parties).map(([value,label]) => ({value,label}))
-const taskStates = [['all','全部待办'],['open','未完成'],['done','已完成'],['overdue','已逾期'],['week','未来 7 天']].map(([value,label]) => ({value,label}))
 const cell = (title,key,mobile=false,align=undefined) => ({ title,key,dataIndex:key,align,...(mobile?{responsive:['sm']}:{} ) })
 const columnSets = {
  items: [cell('名称','name'),cell('类别','type',true),cell('数量','quantity',true,'right'),cell('单价','unit_price',true,'right'),cell('操作','action')],
- tasks: [cell('待办事项','title'),cell('办理方','party',true),cell('截止日期','due_date',true),cell('状态','status',true),cell('操作','action')],
  materials: [cell('文件名','name'),cell('分类','category',true),cell('归属','party',true),cell('操作','action')],
 }
 const index = ref(1)
@@ -33,15 +31,14 @@ const size = 20
 const last = computed(() => Math.max(1,Math.ceil(total.value/size)))
 const rowKey = row => row.id ?? row.__index
 const data = computed(() => props.tab==='items' ? (props.project.items||[]).map((item,__index)=>({...item,__index})) : records.value)
-const searchLabel = computed(() => props.tab==='tasks'?'搜索待办':'搜索材料')
-const filterLabel = computed(() => props.tab==='tasks'?'待办状态':'材料归属')
-const filterOptions = computed(() => props.tab==='tasks' ? taskStates : [{value:'',label:'全部归属'},...partyOptions])
+const searchLabel = '搜索材料'
+const filterLabel = '材料归属'
+const filterOptions = [{value:'',label:'全部归属'},...partyOptions]
 const emptyText = computed(() => {
  if (listError.value) return '未能读取列表。'
  if (busyList.value) return '正在读取…'
  if (props.tab==='items') return '暂无设备或服务。'
- const filtered = query.value || (filter.value && filter.value!=='all')
- return props.tab==='tasks' ? (filtered?'没有符合条件的待办。':'暂无待办。') : (filtered?'没有符合条件的材料。':'暂无项目材料。')
+ return query.value || filter.value ? '没有符合条件的材料。':'暂无项目材料。'
 })
 const path = computed(() => '/api/projects/'+encodeURIComponent(props.project.id))
 const notice = (message,error=false) => emit('notice',{message,error})
@@ -60,8 +57,8 @@ function cancelRead(){
 }
 async function reload(page=index.value,focus=false){
  cancelRead()
- if (props.tab==='items') return
- const stamp=seq, tab=props.tab
+ if (props.tab!=='materials') return
+ const stamp=seq
  const request=new AbortController()
  controller=request
  index.value=page
@@ -70,14 +67,11 @@ async function reload(page=index.value,focus=false){
  listError.value=''
  const params=new URLSearchParams({page:String(page),page_size:String(size)})
  if(query.value.trim()) params.set('q',query.value.trim())
- if(tab==='tasks'){
-  params.set('state',filter.value||'all')
-  params.set('today',today())
- } else if(filter.value) params.set('party',filter.value)
+ if(filter.value) params.set('party',filter.value)
  try{
-  const response=await api(path.value+'/'+tab+'?'+params,undefined,'GET',request.signal)
+  const response=await api(path.value+'/materials?'+params,undefined,'GET',request.signal)
   if(stamp!==seq) return
-  if(!Array.isArray(response[tab])||!Number.isSafeInteger(response.total)||response.total<0||
+  if(!Array.isArray(response.materials)||!Number.isSafeInteger(response.total)||response.total<0||
      !Number.isSafeInteger(response.page)||response.page<1||!Number.isSafeInteger(response.page_size)||response.page_size<1)
    throw new Error('列表响应无效，请重试。')
   if(page>Math.max(1,Math.ceil(response.total/response.page_size)))
@@ -85,7 +79,7 @@ async function reload(page=index.value,focus=false){
   index.value=response.page
   remember(response.page)
   total.value=response.total
-  records.value=response[tab]
+  records.value=response.materials
   if(focus) { await nextTick(); pagerStatus.value?.focus({preventScroll:true}) }
  }catch(e){
   if(stamp!==seq||e.name==='AbortError') return
@@ -119,7 +113,7 @@ function onFilter(value){
 watch([()=>props.project.id,()=>props.tab],()=>{
  const saved=viewFilters.get(filterKey())
  query.value=saved?.query??''
- filter.value=saved?.filter??(props.tab==='tasks'?'all':'')
+ filter.value=saved?.filter??''
  records.value=[]
  total.value=0
  listError.value=''
@@ -127,17 +121,13 @@ watch([()=>props.project.id,()=>props.tab],()=>{
  void reload(saved?.page??1)
 },{immediate:true})
 onBeforeUnmount(cancelRead)
-const taskBody = record => ({title:record.title,party:record.party,due_date:record.due_date,notes:record.notes,done:record.done})
-const taskPath = record => path.value+'/tasks'+(record?'/'+encodeURIComponent(record.id):'')
-const taskState = row => row.done?'已完成':row.due_date&&row.due_date<today()?'已逾期':'待完成'
-const taskLate = row => taskState(row)==='已逾期'
 const quantity = row => [row.quantity,row.unit].filter(Boolean).join(' ')||'—'
 const uploadFile=ref(null)
 const itemNames=[['name','名称（必填）'],['spec','规格 / 服务范围'],['quantity','数量'],['unit','单位'],['unit_price','单价'],['notes','备注']]
 const modal=reactive({open:false,kind:'',title:'',error:'',busy:false,record:null,rowPosition:-1})
 const form=reactive({})
 let opener, restoreToRow=false
-const dialogTarget = computed(()=>modal.record?.name??modal.record?.title??'')
+const dialogTarget = computed(()=>modal.record?.name??'')
 const modalSubmit = computed(()=>modal.kind==='remove'?'确认移除':props.tab==='materials'?'上传':'保存')
 function begin(kind,record,event){
  modal.error=''
@@ -150,13 +140,10 @@ function begin(kind,record,event){
  for(const key of Object.keys(form)) delete form[key]
  uploadFile.value=null
  if(kind==='remove'){
-  modal.title={items:'移除设备或服务',tasks:'移除待办',materials:'移除项目材料'}[props.tab]
+  modal.title={items:'移除设备或服务',materials:'移除项目材料'}[props.tab]
  }else if(props.tab==='items'){
   modal.title=record?'编辑设备或服务':'登记设备或服务'
   Object.assign(form,{type:record?.type||'equipment'},Object.fromEntries(itemNames.map(([k])=>[k,record?.[k]||''])))
- }else if(props.tab==='tasks'){
-  modal.title=record?'编辑待办':'新建待办'
-  Object.assign(form,record?taskBody(record):{title:'',party:'internal',due_date:'',notes:'',done:false})
  }else{
   modal.title='上传项目材料'
   Object.assign(form,{category:'',party:'internal'})
@@ -197,10 +184,6 @@ async function submit(){
     await saveItem((props.project.items||[]).filter((_,i)=>i!==record.__index))
     emit('reload-project')
     message='条目已移除。'
-   }else if(tab==='tasks'){
-    await api(taskPath(record)+'/remove',{expected_revision:record.revision})
-    await reload()
-    message='待办已移除。'
    }else{
     await api('/api/materials/'+encodeURIComponent(record.id)+'/remove',{})
     await reload()
@@ -216,11 +199,6 @@ async function submit(){
    await saveItem(items)
    emit('reload-project')
    message='项目明细已保存。'
-  }else if(tab==='tasks'){
-   if(!form.title.trim()) throw new Error('请填写待办名称。')
-   await api(taskPath(record),{...form,title:form.title.trim(),...(record?{expected_revision:record.revision}:{})},record?'PUT':'POST')
-   await reload(record?index.value:1)
-   message=record?'待办已更新。':'待办已创建。'
   }else{
    const file=checkedFile(uploadFile.value,12)
    await api(path.value+'/materials',{name:file.name,category:form.category,party:form.party,data:await encodeFile(file)})
@@ -237,17 +215,6 @@ async function submit(){
   modal.busy=false
  }
 }
-const changing=ref('')
-async function toggle(record){
- if(changing.value) return
- changing.value=record.id
- try{
-  await api(taskPath(record),{...taskBody(record),done:!record.done,expected_revision:record.revision},'PUT')
-  await reload()
-  notice(record.done?'待办已重新打开。':'待办已完成。')
- }catch(e){ notice(e.message,true) }
- finally{ changing.value='' }
-}
 </script>
 
 <template>
@@ -259,7 +226,7 @@ async function toggle(record){
   <div v-if="tab!=='items'" class="ant-ledger-filters">
    <label class="field">{{ searchLabel }}
     <Input :aria-label="searchLabel" type="search" :value="query" :maxlength="120"
-           :placeholder="tab==='tasks'?'待办标题或备注':'文件名或分类'" @update:value="onQuery" />
+           placeholder="文件名或分类" @update:value="onQuery" />
    </label>
    <label class="field">{{ filterLabel }}
     <Select :aria-label="filterLabel" :value="filter" :options="filterOptions" @update:value="onFilter" />
@@ -270,23 +237,19 @@ async function toggle(record){
           :custom-row="()=>({class:'record ledger-row'})" size="small" :aria-label="heading">
     <template #emptyText>{{ emptyText }}</template>
     <template #bodyCell="{column,record}">
-     <template v-if="column.key==='name'||column.key==='title'">
+     <template v-if="column.key==='name'">
       <strong>{{ record[column.key] }}</strong>
       <p v-if="record.spec" class="ledger-meta">{{ record.spec }}</p>
       <p v-if="record.notes" class="ledger-note">{{ record.notes }}</p>
       <p class="ledger-narrow ledger-meta" v-if="tab==='items'">{{ itemType[record.type] }} · 数量 {{ quantity(record) }} · 单价 {{ record.unit_price||'—' }}</p>
-      <p class="ledger-narrow ledger-meta" v-else-if="tab==='tasks'">{{ parties[record.party] }} · {{ record.due_date||'无截止日期' }} · <span :class="{'late-text':taskLate(record)}">{{ taskState(record) }}</span></p>
       <p class="ledger-narrow ledger-meta" v-else>{{ record.category }} · {{ parties[record.party] }}</p>
      </template>
      <template v-else-if="column.key==='type'">{{ itemType[record.type] }}</template>
      <template v-else-if="column.key==='quantity'">{{ quantity(record) }}</template>
      <template v-else-if="column.key==='unit_price'">{{ record.unit_price||'—' }}</template>
      <template v-else-if="column.key==='party'">{{ parties[record.party] }}</template>
-     <template v-else-if="column.key==='due_date'"><time v-if="record.due_date" :datetime="record.due_date">{{record.due_date}}</time><span v-else>—</span></template>
-     <template v-else-if="column.key==='status'"><span :class="{'late-text':taskLate(record)}">{{ taskState(record) }}</span></template>
      <template v-else-if="column.key==='action'">
       <div class="ledger-row-actions">
-       <Button v-if="tab==='tasks'" type="link" :disabled="Boolean(changing)" @click="toggle(record)">{{record.done?'重新打开':'标为完成'}}</Button>
        <Button v-if="tab!=='materials'" type="link" @click="begin('edit',record,$event)">编辑</Button>
        <Button v-else type="link" :href="'/api/materials/'+encodeURIComponent(record.id)+'/download'">下载</Button>
        <Button type="link" danger class="ledger-remove" @click="begin('remove',record,$event)">移除</Button>
@@ -301,7 +264,6 @@ async function toggle(record){
    <Button v-else size="small" :disabled="busyList||index<=1" @click="reload(index-1,true)">上一页</Button>
    <Button v-if="!listError" size="small" :disabled="busyList||index>=last" @click="reload(index+1,true)">下一页</Button>
   </div>
-  <p v-if="tab==='tasks'" class="help">逾期和未来 7 天按本机日期，仅含未完成待办。</p>
 
   <Modal transition-name="" mask-transition-name="" :open="modal.open" :title="modal.title" :closable="!modal.busy" :keyboard="!modal.busy"
          :mask-closable="false" :focus-trigger-after-close="false" wrap-class-name="promaga-ledger-dialog"
@@ -316,13 +278,6 @@ async function toggle(record){
       <Input.TextArea v-if="key==='notes'" v-model:value="form[key]" :aria-label="label" :maxlength="2000" :rows="2"/>
       <Input v-else :class="{'ledger-initial':key==='name'}" v-model:value="form[key]" :aria-label="label" :maxlength="160" :inputmode="key==='quantity'||key==='unit_price'?'decimal':undefined" />
      </Form.Item>
-    </template>
-    <template v-else-if="tab==='tasks'">
-     <Form.Item label="待办标题（必填）" required><Input class="ledger-initial" v-model:value="form.title" aria-label="待办标题（必填）" :maxlength="160"/></Form.Item>
-     <Form.Item label="办理方"><Select v-model:value="form.party" aria-label="办理方" :options="partyOptions"/></Form.Item>
-     <Form.Item label="截止日期"><Input v-model:value="form.due_date" aria-label="截止日期" type="date"/></Form.Item>
-     <Form.Item label="待办备注"><Input.TextArea v-model:value="form.notes" aria-label="待办备注" :maxlength="2000" :rows="2"/></Form.Item>
-     <Form.Item><label><input v-model="form.done" type="checkbox"/> 标为已完成</label></Form.Item>
     </template>
     <template v-else>
      <Form.Item label="材料文件（必填）" required extra="每份最多 12 MiB。">
@@ -351,7 +306,6 @@ async function toggle(record){
 .ledger-row-actions :deep(.ant-btn) {height:auto;min-height:32px;padding:2px 0;white-space:normal;}
 .ledger-note,.ledger-meta {margin:2px 0 0;font-size:.88em;line-height:1.4;white-space:pre-wrap;}
 .ledger-narrow {display:none;}
-.late-text {font-weight:600;color:#a12027;}
 .ledger-modal-error {padding:8px 10px;color:#9b171e;background:#fff2f0;border-inline-start:2px solid #c12d34;}
 .ledger-confirm-copy {overflow-wrap:anywhere;}
 @media(max-width:575px){

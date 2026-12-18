@@ -202,6 +202,164 @@ async function verifyProjectSwitch(p, context, base) {
 }
 
 
+async function verifyBatchGeneration(p,context,base) {
+  const post=async (url,data,method='POST')=>{
+    const res=await context.request.fetch(base+url,{method,headers:{'X-Promaga':'1'},data});
+    assert(res.ok(),await res.text());
+    return res.json();
+  };
+  const doc=await (await context.request.get(base+'/api/samples/docx')).body();
+  const excel=await (await context.request.get(base+'/api/samples/xlsx')).body();
+  const upload=async (name,bytes,bind=true)=>{
+    const {template}=await post('/api/templates',{name,data:bytes.toString('base64')});
+    if(bind) {
+      const bindings=Object.fromEntries(template.markers.map(m=>[m.key,template.bindings[m.key]||{kind:'blank'}]));
+      await post('/api/templates/'+template.id+'/bindings',{expected_revision:template.revision,bindings},'PUT');
+    }
+    return template;
+  };
+  const older=await upload('batch-second-page.docx',doc);
+  for(let i=0;i<20;i++)await upload('batch-unbound-'+i+'.docx',doc,false);
+  const spare=await upload('batch-still-queued.docx',doc);
+  const recent=await upload('batch-first-page.xlsx',excel);
+  const projectId=await p.locator('.project-link[aria-current=true]').getAttribute('data-project');
+  const endpoint=base+'/api/projects/'+projectId+'/generate';
+  const archive=async id=>(await (await context.request.get(base+'/api/projects/'+id+'/outputs?page_size=100')).json()).outputs;
+  await chooseTab(p,'直出与归档');
+  const list=p.getByTestId('output-template-list');
+  const toolbar=p.getByTestId('template-generation-toolbar');
+  const run=button(toolbar,'生成');
+  const row=template=>list.getByRole('row').filter({has:text(p,template.name)});
+  const result=(template,state)=>p.locator('[data-testid=generation-result-row][data-status="'+state+'"]').filter({hasText:template.name});
+  const page=num=>p.getByRole('tabpanel').locator('.ant-pagination-item-'+num);
+  await row(recent).waitFor();
+  assert(await run.isDisabled(),'empty selection cannot start a batch');
+  const unbound=list.getByRole('row').filter({hasText:'batch-unbound-19.docx'});
+  assert(await unbound.getByRole('checkbox').isDisabled(),'binding is required before selection');
+  await row(recent).getByRole('checkbox').focus();
+  await p.keyboard.press('Space');
+  assert(await row(recent).getByRole('checkbox').isChecked());
+  await page(2).click();
+  await row(older).getByRole('checkbox').check();
+  await widthFits(p);
+  assert(await run.isEnabled(),'selections on different pages aggregate');
+
+  const requests=[],responses=new Map();
+  let rejectRecent=true, loseOlder=false;
+  const inject=async route=>{
+    const req=route.request();
+    if(req.method()!=='POST') return route.fallback();
+    const record=req.postDataJSON();requests.push(record.template_id);
+    assert.deepEqual(record.signatures||{},{});assert.notEqual(record.signature_confirmed,true);
+    if(record.template_id===recent.id&&rejectRecent) {
+      return route.fulfill({status:400,json:{error:'合成模板暂不能出件，请修正后重试。'}});
+    }
+    const res=await route.fetch();
+    assert(res.ok(),await res.text());
+    responses.set(record.template_id,(await res.json()).output);
+    if(record.template_id===older.id&&loseOlder) return route.abort('failed');
+    await route.fulfill({response:res});
+  };
+  await p.route(endpoint,inject);
+  try {
+    // Dispatch both clicks immediately while the same batch has no response.
+    await run.evaluate(button=>{button.click();button.click();});
+    await result(older,'succeeded').waitFor();
+    await result(recent,'failed').waitFor();
+    assert.equal(await p.getByRole('dialog').count(),0);
+    assert.equal(requests.length,2,'double click cannot enqueue the same batch twice');
+    assert.deepEqual(new Set(requests),new Set([older.id,recent.id]));
+    const first=responses.get(older.id);
+    assert.equal(first.kind,'docx');
+    const download=async template=>{
+      const out=responses.get(template.id);
+      const link=result(template,'succeeded').locator('a[href="/api/outputs/'+out.id+'/download"]');
+      const pending=p.waitForEvent('download');
+      await link.click();
+      const actual=await pending;
+      assert.equal(actual.suggestedFilename(),out.name);
+      const bytes=await fs.readFile(await actual.path());
+      assert.equal(bytes.subarray(0,2).toString(),'PK');
+      assert(!bytes.includes(Buffer.from((out.kind==='docx'?'word':'xl')+'/media/')),'ordinary batch never embeds PNG');
+    };
+    await download(older);
+    assert.equal((await archive(projectId)).filter(item=>item.template_name===recent.name).length,0,
+      'a confirmed failed item must not create an archive');
+    rejectRecent=false;
+    await button(result(recent,'failed'),'重试').click();
+    await result(recent,'succeeded').waitFor();
+    assert.equal(responses.get(recent.id).kind,'xlsx');
+    await download(recent);
+    assert.equal(requests.filter(id=>id===older.id).length,1,'retry only re-runs the failed item');
+    assert.equal(requests.filter(id=>id===recent.id).length,2);
+    assert.equal((await archive(projectId)).filter(item=>item.template_name===recent.name).length,1);
+
+    // The service really commits the next file, but the browser never receives its receipt.
+    loseOlder=true;
+    if(!await row(older).isVisible())await page(2).click();
+    const again=button(row(older),'生成');
+    await again.click();
+    await result(older,'uncertain').waitFor();
+    assert.equal(await button(result(older,'uncertain'),'重试').count(),0);
+    const accepted=responses.get(older.id);
+    assert.notEqual(accepted.id,first.id);
+    assert((await archive(projectId)).some(record=>record.id===accepted.id));
+    const uncertainDialog=p.getByRole('dialog',exact('核对生成记录'));
+    await again.click();
+    await uncertainDialog.waitFor();
+    await button(uncertainDialog,'返回查看').click();
+    await uncertainDialog.waitFor({state:'hidden'});
+    assert(await row(older).getByRole('checkbox').isDisabled(),'unknown result cannot join a new batch');
+    await chooseTab(p,'基础信息');
+    await chooseTab(p,'直出与归档');
+    await page(2).click();
+    await button(row(older),'生成').click();
+    await uncertainDialog.waitFor();
+    assert.equal(requests.filter(id=>id===older.id).length,2,'unknown result is not blindly resubmitted');
+    await button(uncertainDialog,'返回查看').click();
+    await uncertainDialog.waitFor({state:'hidden'});
+  } finally { await p.unroute(endpoint,inject); }
+
+  await page(1).click();
+  await row(recent).getByRole('checkbox').check();
+  await row(spare).getByRole('checkbox').check();
+  let committed,release;
+  const committedPromise=new Promise(r=>committed=r);
+  const held=new Promise(r=>release=r);
+  const oldQueue=[];
+  const pause=async route=>{
+    const req=route.request();
+    if(req.method()!=='POST')return route.fallback();
+    oldQueue.push(req.postDataJSON().template_id);
+    const res=await route.fetch();
+    assert(res.ok(),await res.text());
+    const {output}=await res.json();
+    committed(output);
+    await held;
+    await route.fulfill({response:res});
+  };
+  await p.route(endpoint,pause);
+  try {
+    await run.click();
+    let due;const out=await Promise.race([committedPromise,new Promise((_,reject)=>{due=setTimeout(()=>reject(Error('first batch file not committed')),6000);})]).finally(()=>clearTimeout(due));
+    await button(p,'切换项目').click();
+    const other=p.locator('.project-link[aria-current=false]').first();
+    const otherId=await other.getAttribute('data-project');
+    const otherCaption=await other.locator('.project-name').innerText();
+    await other.click();
+    await settleProject(p,otherCaption);
+    release();
+    await chooseTab(p,'直出与归档');
+    assert(await run.isDisabled(),'new project has no old selection');
+    await p.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+    assert.equal(oldQueue.length,1,'must not send remaining items after project switch');
+    assert.equal(await p.getByTestId('direct-output').locator('a[href="/api/outputs/'+out.id+'/download"]').count(),0);
+    assert((await archive(projectId)).some(record=>record.id===out.id));
+    assert(!(await archive(otherId)).some(record=>record.id===out.id));
+  } finally { release();await p.unroute(endpoint,pause); }
+}
+
+
 async function main() {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'promaga-ui-'));
   let server, browser;
@@ -369,37 +527,40 @@ async function main() {
       const templateName = path.basename(file);
       const templateRow = templateList.getByRole('row').filter({ has: text(p,templateName) });
       await text(templateRow,kind==='docx'?'Word · DOCX':'Excel · XLSX').waitFor();
-      assert.equal(await button(p,'生成并归档').count(),0,'generation requires an explicit template row');
-      await button(templateRow,'选择此模板').focus();
-      await p.keyboard.press('Enter');
-      await focused(p,p.getByRole('heading',exact('生成 '+templateName)));
-      await widthFits(p);
-      const fileInput=p.getByRole('tabpanel').locator('input[type=file]');
-      const confirm=p.getByRole('tabpanel').getByRole('checkbox');
-      const blankWarning = text(p,'以下签名位置将留空：授权签名');
-      await blankWarning.waitFor();
-      await fileInput.setInputFiles({ name:'synthetic-pixel.png',mimeType:'image/png',buffer:PNG });
-      await blankWarning.waitFor({state:'hidden'});
-      await button(p,'生成并归档').click();
-      await text(p,'请确认你有权使用选中的签名图片。').waitFor();
-      await confirm.check();
-      await fileInput.setInputFiles({ name:'replacement-synthetic-pixel.png',mimeType:'image/png',buffer:REPLACEMENT_PNG });
-      assert.equal(await confirm.isChecked(),false,'authorization must not carry to a replacement file');
-      await button(p,'生成并归档').click();
-      await text(p,'请确认你有权使用选中的签名图片。').waitFor();
-      await confirm.check();
+      assert.equal(await p.locator('.office-generate').count(),0,'no persistent generation form');
+      assert.equal(await p.getByRole('dialog').count(),0,'normal row actions require no dialog');
+      const make = button(templateRow,'生成');
+      const sign = button(templateRow,'带签名生成');
       const archiveSearch=p.getByRole('tabpanel').getByLabel('搜索成品',{exact:true});
       await archiveSearch.fill('不匹配本次成品的筛选');
       await text(p,'没有符合条件的成品。').waitFor();
+      await sign.focus();
+      await p.keyboard.press('Enter');
+      const signingDialog=p.getByRole('dialog',exact('带签名生成'));
+      await signingDialog.waitFor();
+      const fileInput=signingDialog.locator('input[type=file]');
+      const confirm=signingDialog.getByRole('checkbox');
+      const blankWarning = text(signingDialog,'以下签名位置将留空：授权签名');
+      await blankWarning.waitFor();
+      await fileInput.setInputFiles({ name:'synthetic-pixel.png',mimeType:'image/png',buffer:PNG });
+      await blankWarning.waitFor({state:'hidden'});
+      await button(signingDialog,'生成并归档').click();
+      await text(signingDialog,'请确认你有权使用选中的签名图片。').waitFor();
+      await confirm.check();
+      await fileInput.setInputFiles({ name:'replacement-synthetic-pixel.png',mimeType:'image/png',buffer:REPLACEMENT_PNG });
+      assert.equal(await confirm.isChecked(),false,'authorization must not carry to a replacement file');
+      await button(signingDialog,'生成并归档').click();
+      await text(signingDialog,'请确认你有权使用选中的签名图片。').waitFor();
+      await confirm.check();
       const blockArchive='**/api/projects/*/outputs?*';
       const failArchive=route=>route.abort('failed');
       await p.route(blockArchive,failArchive);
       const generation=p.waitForResponse(response=>response.request().method()==='POST' && response.url().endsWith('/generate'));
-      await button(p,'生成并归档').click();
+      await button(signingDialog,'生成并归档').click();
       const {output: generated}=await (await generation).json();
-      const directDownload=p.getByTestId('direct-output').getByRole('link',exact('下载本次生成文件'));
+      await signingDialog.waitFor({state:'hidden'});
+      const directDownload=p.locator('[data-testid=direct-output] a[href="/api/outputs/'+generated.id+'/download"]');
       await directDownload.waitFor();
-      assert.equal(await directDownload.getAttribute('href'),'/api/outputs/'+generated.id+'/download');
       await text(p.getByTestId('direct-output'),generated.name).waitFor();
       await text(p,'未能读取生成记录').waitFor();
       assert.equal(await archiveSearch.inputValue(),'不匹配本次成品的筛选');
@@ -411,14 +572,24 @@ async function main() {
       await p.unroute(blockArchive,failArchive);
       await archiveSearch.fill('');
       await p.getByRole('link',exact('下载成品')).first().waitFor();
-      assert.equal(await fileInput.inputValue(),'');
-      assert.equal(await confirm.isChecked(),false);
-      // Generate again without explicit PNG: resulting Word/Excel must have no image.
-      await p.getByRole('button', exact('生成并归档')).click();
+
+      // A normal row generates immediately, without opening any signature UI.
+      // It cannot carry the file or confirmation from the previous signed render.
+      const ordinaryResponse=p.waitForResponse(response=>response.request().method()==='POST' && response.url().endsWith('/generate'));
+      await make.focus();
+      await p.keyboard.press('Enter');
+      const ordinary=await ordinaryResponse;
+      assert(ordinary.ok());
+      const payload=ordinary.request().postDataJSON();
+      assert.deepEqual(payload.signatures||{},{});
+      assert.notEqual(payload.signature_confirmed,true);
+      assert.equal(await p.getByRole('dialog').count(),0,'direct generation must not open a dialog');
+      const {output:unsigned}=await ordinary.json();
+      assert.equal(unsigned.kind,kind);
+      await p.locator('[data-testid=direct-output] a[href="/api/outputs/'+unsigned.id+'/download"]').waitFor();
       const records=p.getByRole('link', exact('下载成品'));
       await p.waitForFunction(expected=>Array.from(document.querySelectorAll('a[href$="/download"]'))
         .filter(x=>x.textContent==='下载成品').length===expected, archived.length+2);
-      await focused(p,directDownload);
       const [one,two]=await Promise.all([records.nth(0).getAttribute('href'),records.nth(1).getAttribute('href')]);
       assert.notEqual(one,two);
       const outputs=[];
@@ -576,11 +747,12 @@ async function main() {
     }
 
     await verifyProjectSwitch(p,context,base);
+    await verifyBatchGeneration(p,context,base);
 
     assert.deepEqual(await p.evaluate(()=>globalThis.__promagaCspViolations),[], 'unexpected Content-Security-Policy violations');
     assert.deepEqual(errors,[], 'unexpected browser errors');
     assert.deepEqual(external,[], 'attempted network traffic outside loopback app');
-    console.log('Promaga browser verified: real Ant Modal/Form/Select/Table and six tabs at 1440/390/320px, keyboard/focus, all three row delete confirmations and blocked-transport retry, input validation, empty/loading/retry, material, tasks, DOCX/XLSX consent and archive.');
+    console.log('Promaga browser verified: real Ant Modal/Form/Select/Table and six tabs at 1440/390/320px, keyboard/focus, all three row delete confirmations and blocked-transport retry, input validation, empty/loading/retry, material, tasks, DOCX/XLSX per-row and across-page batch, separate consent, archive and uncertain receipts.');
   } finally {
     if(browser) await browser.close();
     if(server && server.exitCode===null && server.signalCode===null) {

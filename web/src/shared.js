@@ -20,7 +20,13 @@ export async function api(path, data, method = 'POST', signal) {
     throw Error('无法访问本机服务，请重试。')
   }
   const json = await response.json().catch(() => null)
-  if (!response.ok || !json) throw Error(json?.error || '读取失败，请确认本机服务正在运行。')
+  if (!response.ok || !json) {
+    const appError = typeof json?.error === 'string' && Boolean(json.error.trim())
+    throw Object.assign(Error(appError ? json.error : '读取失败，请确认本机服务正在运行。'), {
+      status: response.status,
+      appError,
+    })
+  }
   return json
 }
 

@@ -4,11 +4,63 @@
 
 ## 启动
 
+在项目根目录执行以下命令。启动后打开 **http://127.0.0.1:8765**。Compose 默认只向本机发布端口，运行数据保存在命名卷 `promaga-data`。
+
+### 首次启动或更新源码后重建
+
 ```sh
 docker compose up -d --build
 ```
 
-用浏览器打开 **http://127.0.0.1:8765**。Compose 默认只向本机发布端口；运行数据保存在命名卷 `promaga-data`。正常停止：`docker compose down`；不要加 `--volumes`（会删数据）。Docker 多阶段构建：Node 只负责在构建阶段编译前端；运行镜像只有 Python 服务与本地静态文件。首次构建需取得基础镜像和锁定的 npm 包。完全离线时，先在联网机完成构建，用 `docker save -o promaga-local.tar promaga:local` / `docker load -i promaga-local.tar` 搬到相同系统架构的离线机，再用 `docker compose up -d --no-build`。
+首次构建需要联网获取基础镜像和锁定的 npm 包。Node 只负责在构建阶段编译前端，运行镜像只有 Python 服务与本地静态文件。
+
+### 日常启动和停止
+
+已有 `promaga:local` 镜像且源码未更新时，Kiri 和其他 Docker 环境都可以跳过构建。
+
+```sh
+docker compose up -d --no-build --wait
+docker compose ps
+```
+
+状态显示 `healthy` 即可访问。停止服务用 `docker compose down`。**不要加 `--volumes`，否则会删除数据卷。**
+
+### Windows 上使用 Kiri 时构建报错
+
+如果构建在 `load metadata` 或 `could not fetch content descriptor` 处报 `not found`，可在 PowerShell 中执行下面整段命令。它按 Dockerfile 锁定的 SHA256 摘要拉取镜像，再用本地标签构建。替换只在内存中生效，保留原文件。更新源码后若仍遇到相同错误，重新执行这段命令。
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $engine = docker --context default info --format '{{.ID}}'
+    if ($LASTEXITCODE -ne 0 -or !$engine) { throw '无法连接 default 引擎' }
+    $kiri = docker --context kiri info --format '{{.ID}}'
+    if ($LASTEXITCODE -ne 0 -or $engine -ne $kiri) {
+        throw '请确认 Kiri 已启动，且 default 和 kiri 指向同一个引擎'
+    }
+
+    $df = Get-Content Dockerfile -Raw
+    foreach ($m in [regex]::Matches($df, '(?m)^FROM ((\w+):\S+@sha256:([a-f0-9]{64}))')) {
+        $ref = $m.Groups[1].Value
+        $tag = 'projdesk-base-' + $m.Groups[2].Value + ':' + $m.Groups[3].Value.Substring(0, 12)
+        docker --context kiri pull $ref
+        if ($LASTEXITCODE) { throw "拉取失败 $ref" }
+        docker --context kiri tag $ref $tag
+        if ($LASTEXITCODE) { throw "添加标签失败 $tag" }
+        $df = $df.Replace($ref, $tag)
+    }
+
+    $df | docker --context default buildx build --builder default --load -t promaga:local -f - .
+    if ($LASTEXITCODE) { throw '构建失败' }
+    docker --context kiri compose up -d --no-build --wait
+}
+```
+
+### 离线启动
+
+先在联网机完成构建，用 `docker save -o promaga-local.tar promaga:local` / `docker load -i promaga-local.tar` 搬到相同系统架构的离线机，再用 `docker compose up -d --no-build`。
+
+### 直接使用 Python 启动
 
 也可在 Linux、macOS 或 Windows 上使用 **Python 3.12+**，无需安装 PyPI 包。干净源码首次构建前端需 **Node 24**：
 

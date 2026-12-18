@@ -17,6 +17,7 @@ const browserArgs = [
 ];
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMQSgn6DwADHAHIy8uUlgAAAABJRU5ErkJggg==', 'base64');
+const REPLACEMENT_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4/5/hPwAH/QL+ppTFtAAAAABJRU5ErkJggg==', 'base64');
 const tabs = ['基础信息', '设备与服务', '待办', '项目材料', '模板与绑定', '直出与归档'];
 const ledgers = {
   '设备与服务':'设备与服务明细', '待办':'项目待办', '项目材料':'项目材料', '直出与归档':'生成记录',
@@ -37,7 +38,8 @@ async function widthFits(p) {
 }
 async function ledger(p,name) {
   const panel=p.getByRole('tabpanel');
-  const ant=panel.locator('.ant-table');
+  const area = name === '直出与归档' ? panel.locator('section[aria-labelledby=archive-title]') : panel;
+  const ant=area.locator('.ant-table');
   await ant.waitFor();
   const table=ant.locator('table').first();
   await table.waitFor();
@@ -99,6 +101,106 @@ async function startApp(tmp) {
     return [p,port];
   } catch(e) { p.kill(); throw e; }
 }
+
+async function verifyProjectSwitch(p, context, base) {
+  await p.setViewportSize({width:1440,height:980});
+  await chooseTab(p,'基础信息');
+  const currentId=await p.locator('.project-link[aria-current=true]').getAttribute('data-project');
+  const before=(await (await context.request.get(base+'/api/projects/'+currentId)).json()).project;
+  const add=await context.request.post(base+'/api/projects',{
+    headers:{'X-Promaga':'1'},data:{name:'合成项目 · 单独切换校验',code:'UX-SECOND',fields:{},items:[]},
+  });
+  assert(add.ok(),'create independent synthetic project');
+  const other=(await add.json()).project;
+  const otherUrl=base+'/api/projects/'+other.id;
+  const otherRow=p.locator('[data-project="'+other.id+'"]');
+  const search=p.locator('#filter');
+  await search.fill(other.code);
+  await otherRow.waitFor();
+  await search.fill('');
+  await p.locator('[data-project="'+before.id+'"]').waitFor();
+
+  let release;
+  const held=new Promise(r=>{release=r;});
+  const delay=async route=>{
+    if(route.request().method()!=='GET') return route.fallback();
+    await held;
+    await route.fallback();
+  };
+  const writes=[];
+  const onWrite=r=>{if(r.method()==='PUT' && /^\/api\/projects\/[^/]+$/.test(new URL(r.url()).pathname)) writes.push(r.url());};
+  p.on('request',onWrite);
+  await p.route(otherUrl,delay);
+  try {
+    const pending=p.waitForRequest(r=>r.method()==='GET'&&r.url()===otherUrl);
+    await otherRow.click();
+    await pending;
+    await button(p,'编辑基础信息').click();
+    const editor=p.getByRole('dialog',exact('编辑项目档案'));
+    const name=editor.locator('#project-edit-name');
+    assert.equal(await name.inputValue(),before.name);
+    await name.fill('草稿留在原项目');
+    await editor.locator('#project-edit-code').fill('UX-UNSAVED');
+    release();
+    await p.locator('main h1').getByText(other.name,{exact:true}).waitFor();
+    await button(editor,'保存').click();
+    await editor.getByText(/当前项目已切换/).waitFor();
+    assert.equal(writes.length,0,'old draft may never issue a write to a different project');
+    assert.equal(await name.inputValue(),'草稿留在原项目','do not discard the unsaved draft');
+    await p.keyboard.press('Escape');
+    await editor.waitFor({state:'hidden'});
+    const original=(await (await context.request.get(base+'/api/projects/'+before.id)).json()).project;
+    const second=(await (await context.request.get(otherUrl)).json()).project;
+    assert.equal(original.name,before.name);
+    assert.equal(second.name,other.name);
+    await button(p,'编辑基础信息').click();
+    await name.fill('合成项目 · 重新打开再保存');
+    await button(editor,'保存').click();
+    await editor.waitFor({state:'hidden'});
+    assert.equal(writes.length,1);
+    assert.equal(writes[0],otherUrl);
+    other.name='合成项目 · 重新打开再保存';
+    await settleProject(p,other.name);
+  } finally {
+    release();
+    p.off('request',onWrite);
+    await p.unroute(otherUrl,delay);
+  }
+
+  let active=other;
+  for(const width of [390,320]) {
+    const target=active.id===other.id ? before:other;
+    await p.setViewportSize({width,height:844});
+    const toggle=button(p,'切换项目');
+    await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-expanded'),'true');
+    const row=p.locator('[data-project="'+target.id+'"]');
+    await row.focus();
+    const targetUrl=base+'/api/projects/'+target.id;
+    const fail=async route=>route.request().method()==='GET'
+      ? route.fulfill({status:503,json:{error:'合成项目切换暂未成功。'}}) : route.fallback();
+    await p.route(targetUrl,fail);
+    try {
+      await p.keyboard.press('Enter');
+      await text(p,'合成项目切换暂未成功。').waitFor();
+      assert.equal(await toggle.getAttribute('aria-expanded'),'true');
+      await focused(p,row);
+      await settleProject(p,active.name);
+    } finally { await p.unroute(targetUrl,fail); }
+    await p.keyboard.press('Enter');
+    await settleProject(p,target.name);
+    await focused(p,p.getByRole('tab',exact('基础信息')));
+    assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+    await toggle.click();
+    await search.focus();
+    await p.keyboard.press('Escape');
+    await focused(p,toggle);
+    assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+    await widthFits(p);
+    active=target;
+  }
+}
+
 
 async function main() {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'promaga-ui-'));
@@ -263,6 +365,15 @@ async function main() {
       await button(p,'保存绑定').click();
       await text(p,'模板绑定已保存。').waitFor();
       await chooseTab(p,'直出与归档');
+      const templateList = p.getByTestId('output-template-list');
+      const templateName = path.basename(file);
+      const templateRow = templateList.getByRole('row').filter({ has: text(p,templateName) });
+      await text(templateRow,kind==='docx'?'Word · DOCX':'Excel · XLSX').waitFor();
+      assert.equal(await button(p,'生成并归档').count(),0,'generation requires an explicit template row');
+      await button(templateRow,'选择此模板').focus();
+      await p.keyboard.press('Enter');
+      await focused(p,p.getByRole('heading',exact('生成 '+templateName)));
+      await widthFits(p);
       const fileInput=p.getByRole('tabpanel').locator('input[type=file]');
       const confirm=p.getByRole('tabpanel').getByRole('checkbox');
       const blankWarning = text(p,'以下签名位置将留空：授权签名');
@@ -272,8 +383,34 @@ async function main() {
       await button(p,'生成并归档').click();
       await text(p,'请确认你有权使用选中的签名图片。').waitFor();
       await confirm.check();
+      await fileInput.setInputFiles({ name:'replacement-synthetic-pixel.png',mimeType:'image/png',buffer:REPLACEMENT_PNG });
+      assert.equal(await confirm.isChecked(),false,'authorization must not carry to a replacement file');
       await button(p,'生成并归档').click();
-      await p.getByText(/文件已生成并归档：/).waitFor();
+      await text(p,'请确认你有权使用选中的签名图片。').waitFor();
+      await confirm.check();
+      const archiveSearch=p.getByRole('tabpanel').getByLabel('搜索成品',{exact:true});
+      await archiveSearch.fill('不匹配本次成品的筛选');
+      await text(p,'没有符合条件的成品。').waitFor();
+      const blockArchive='**/api/projects/*/outputs?*';
+      const failArchive=route=>route.abort('failed');
+      await p.route(blockArchive,failArchive);
+      const generation=p.waitForResponse(response=>response.request().method()==='POST' && response.url().endsWith('/generate'));
+      await button(p,'生成并归档').click();
+      const {output: generated}=await (await generation).json();
+      const directDownload=p.getByTestId('direct-output').getByRole('link',exact('下载本次生成文件'));
+      await directDownload.waitFor();
+      assert.equal(await directDownload.getAttribute('href'),'/api/outputs/'+generated.id+'/download');
+      await text(p.getByTestId('direct-output'),generated.name).waitFor();
+      await text(p,'未能读取生成记录').waitFor();
+      assert.equal(await archiveSearch.inputValue(),'不匹配本次成品的筛选');
+      const dlDirect=p.waitForEvent('download');
+      await directDownload.click();
+      const newFile=await dlDirect;
+      assert.equal(newFile.suggestedFilename(),generated.name);
+      assert.equal((await fs.readFile(await newFile.path())).subarray(0,2).toString(),'PK');
+      await p.unroute(blockArchive,failArchive);
+      await archiveSearch.fill('');
+      await p.getByRole('link',exact('下载成品')).first().waitFor();
       assert.equal(await fileInput.inputValue(),'');
       assert.equal(await confirm.isChecked(),false);
       // Generate again without explicit PNG: resulting Word/Excel must have no image.
@@ -281,8 +418,7 @@ async function main() {
       const records=p.getByRole('link', exact('下载成品'));
       await p.waitForFunction(expected=>Array.from(document.querySelectorAll('a[href$="/download"]'))
         .filter(x=>x.textContent==='下载成品').length===expected, archived.length+2);
-      const target = records.first();
-      await focused(p,target);
+      await focused(p,directDownload);
       const [one,two]=await Promise.all([records.nth(0).getAttribute('href'),records.nth(1).getAttribute('href')]);
       assert.notEqual(one,two);
       const outputs=[];
@@ -438,6 +574,8 @@ async function main() {
       assert(r.ok);
       assert.deepEqual(Buffer.from(await r.arrayBuffer()),bytes,'deletions must not change archived snapshots');
     }
+
+    await verifyProjectSwitch(p,context,base);
 
     assert.deepEqual(await p.evaluate(()=>globalThis.__promagaCspViolations),[], 'unexpected Content-Security-Policy violations');
     assert.deepEqual(errors,[], 'unexpected browser errors');

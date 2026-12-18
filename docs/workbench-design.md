@@ -1,43 +1,38 @@
-# 项目资料台：界面设计决策
+# Promaga：项目台账的界面设计
 
-## 来源与取舍
+## 问题和参考
 
-以 [UI UX Pro Max 固定版本 b8120d26](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/tree/b8120d26abb98dd435d8fdc47f780e44475b357b) 作设计参考。仅在隔离目录审阅并运行其本地 Python/CSV 检索，输入通用设计词，不提供项目资料、模板或签名：
+`3bf91c9` 已统一样式，但实拍还显示一个问题：项目大标题、页面内容、字段和记录都被同样的浅色圆角卡片包住，项目编号和甲乙方在页头与档案重复，真正需要对照的列却不在同一条线上。这轮先改信息结构，再改样式。Promaga 是查材料、登记条目、绑定字段和出件的本地工具，不是产品宣传页。
 
-```sh
-python src/ui-ux-pro-max/scripts/search.py \
-  "internal operations dashboard project management document library offline desktop client minimalist enterprise" \
-  --design-system --persist --output-dir /tmp/workbench-design -p "Project Workbench" -f markdown
-python src/ui-ux-pro-max/scripts/search.py \
-  "responsive wrapping tabs focus visible native dialog compact forms" --stack html-tailwind -n 5
-python src/ui-ux-pro-max/scripts/search.py \
-  "keyboard focus visible mobile touch target inline validation dialog empty state" --domain ux -n 8
-```
+三份上游文件均按固定提交只读核对；本轮不运行它们的脚本或钩子，不安装技能或引入运行依赖。
 
-接受了生成结果的平面样式、左侧项目筛选与右侧工作台、稳定标题层级及就近放置主操作。脚本把这次检索归入 LMS；不套用教育配色、琥珀按钮、远程衬线字体、示例数据、营销主视觉或 Tailwind。CSS 用系统字体、单一深青主色和中性背景；红色只用于需要处理的警示、错误和移除行为。应用没有新增构建或运行依赖。
+- [UI UX Pro Max · UX 指南（b8120d26）](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/blob/b8120d26abb98dd435d8fdc47f780e44475b357b/src/ui-ux-pro-max/data/ux-guidelines.csv)：保留可预期的工作台导航；检查常规文字对比、可见焦点、原生对话框的关闭/回焦及手机宽度。不沿用前次生成稿的远程字体、教育色和多色主按钮。
+- [Impeccable · Operate（71fe3b32）](https://github.com/pbakaus/impeccable/blob/71fe3b32d1ecbef3dd3bc081d559de5b2d584f37/.agents/skills/impeccable/reference/operate.md) 与 [Distill](https://github.com/pbakaus/impeccable/blob/71fe3b32d1ecbef3dd3bc081d559de5b2d584f37/.agents/skills/impeccable/reference/distill.md)：用用户熟悉的标准控件、统一排版和相邻动作降低认读成本。把多层卡片换成标题、留白和有意义的细线；颜色只用来区分主操作、状态和错误。
+- [Taste Skill · 产品与 Dashboard 指南（bada7b70）](https://github.com/Leonxlnx/taste-skill/blob/bada7b70eb0c0f0d59ebfeac5c3022d54646b0eb/skills/taste-skill/SKILL.md)：从实际任务开始，标题和结果相邻，把说明或操作放在其影响的内容旁。没有需要展示的图片、数字指标和营销故事，所以不添加装饰、栏目序号、反复的眉题或口号；用同一份合成资料在浏览器比对整体和细部。
 
-## 六个功能页
+## 六个视图的取舍
 
-| 页面 | 布局与重点 |
+| 视图 | 信息组织 |
 | --- | --- |
-| 基础信息 | 项目状态和编号建立扫读顺序；档案、金额和备注按统一网格显示，自定义字段独立于项目档案。 |
-| 设备与服务 | 相同记录样式显示设备/服务名称、规格和数量；登记是主操作，编辑和移除是次操作。 |
-| 待办 | 筛选、记录和分页对齐；逾期仍明确写出，不以颜色代替文字。 |
-| 项目材料 | 搜索和归属在同一筛选区；上传、下载、移除各归其位。 |
-| 模板与绑定 | 模板管理和标记配置分层；宽屏并排显示标记、绑定和来源，窄屏纵排，不展开更多原生选项。 |
-| 直出与归档 | 区分生成表单与生成记录，不改变签名逐次确认、留空及成品校验。 |
+| 基础信息 | 用区分标签和值的档案清单；编号、状态和甲乙方不在多个面板反复展示。备注单独排，保留自定义字段的编辑入口。 |
+| 设备与服务 | 用连续台账看名称、类型、规格、数量、单价，数值适当对齐；编辑/移除跟着它们影响的行。 |
+| 待办 | 让待办主题、办理方、截止日期与状态可按列查找。逾期等状态有明确文字；筛选和改状态仍使用原入口。 |
+| 项目材料 | 同页筛选、分类和下载；文件名不缩成不明的图标，材料内容仍不在应用里执行或预览。 |
+| 模板与绑定 | 一行对应一个标记；位置、方式和实际来源靠在一起。沿用项目字段、按序号取明细、固定文字、留空和图片签名规则。 |
+| 直出与归档 | 先生成，再查档案；生成区域明确单次图片授权，清单提供下载和原始凭据，并保留校验摘要。 |
 
-统一空状态、加载文字、提交反馈及对话框视觉；窄屏功能栏按宽度回流，无需左右拖动才能看到入口。较长弹窗在中间区域滚动，顶部标题和底部保存/取消仍可见。原生控件、键盘选中与回焦逻辑保留。对准确的 CSS 色对按相对亮度计算：白字/主按钮 6.89:1，次要文字/淡底 6.08:1，选中标签 8.34:1，焦点环/页面 6.33:1，输入边界/白底 3.80:1，错误文字/错误底 6.56:1。上述是代表性色对，不等于完整无障碍认证。
+总是把正文和实用控件放在装饰之前。可用宽度不足时让导航换行、行内详情重排，不靠缩小正文把桌面版塞进手机。主按钮不与危险操作共用表现；实际色对示例：主按钮白字 7.56:1，次级文字/纸面 6.97:1，焦点环/页面 7.18:1，输入边界/白底 4.19:1。它们不等同于全面的无障碍认证。API、SQLite 数据、文件名、模板版本、文档内容、授权和归档规则不在本轮改动范围。
 
-## 验证
-
-运行后端现有测试 `python -m unittest discover -s tests -v`。浏览器回归仅供开发，首次装测试工具与浏览器需要下载依赖；应用自身不需要 Node 或网络。
+## 可复测验收
 
 ```sh
+python -m unittest discover -s tests -v
+# Chromium 和 Playwright 仅用于开发验收，不是 Promaga 的依赖；
+# 测试工具首次下载完成后，从本机端口运行，浏览器拒绝外部请求。
 npm install --no-save --no-package-lock playwright@1.66.0
 npx playwright install chromium
 node scripts/verify_workbench_ui.cjs
 MAX_BINDING_OPTIONS=1000 node scripts/bench_template_binding.cjs
 ```
 
-浏览器脚本用新的临时 SQLite 和本机端口，阻断指向外部的请求；覆盖 1440、390、320 px 的实际入口、键盘与回焦、列表加载/空/失败重试、真实 DOCX/XLSX 上传、绑定、生成以及签名与归档行为。性能脚本继续锁定原生选项数量，不把绝对耗时写死。浏览器验证不能替代 Microsoft Office/WPS 排版验收，也不等同于屏幕阅读器或真机测试。
+浏览器回归覆盖 1440、390、320 px，语义表头和关键行内动作，弹窗、键盘、焦点、空/加载/失败和重试；以生成的合成 Word/Excel 和合成 PNG 验证授权、留空和旧归档字节不变。绑定基准继续使用结构上限，不把不同机器的耗时写成门槛。浏览器回归不替代屏幕阅读器、手机真机或 Microsoft Office/WPS 排版验收。

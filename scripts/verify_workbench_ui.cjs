@@ -18,6 +18,9 @@ const browserArgs = [
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMQSgn6DwADHAHIy8uUlgAAAABJRU5ErkJggg==', 'base64');
 const tabs = ['基础信息', '设备与服务', '待办', '项目材料', '模板与绑定', '直出与归档'];
+const ledgers = {
+  '设备与服务':'设备与服务明细', '待办':'项目待办', '项目材料':'项目材料', '直出与归档':'生成记录',
+};
 const exact = name => ({ name, exact: true });
 function button(p, name) { return p.getByRole('button', exact(name)); }
 function text(p, value) { return p.getByText(value, { exact: true }); }
@@ -27,6 +30,20 @@ async function focused(p, locator) {
 async function widthFits(p) {
   const sizes = await p.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
   assert(sizes[0] <= sizes[1], 'document spills horizontally: '+sizes.join(' > '));
+}
+async function ledger(p,name) {
+  const panel=p.getByRole('tabpanel');
+  const table=panel.getByRole('table',exact(ledgers[name]));
+  await table.waitFor();
+  assert(await table.evaluate(n=>n instanceof HTMLTableElement),'ledger must be a native table');
+  const headers=table.locator(':scope > thead th[scope=col]');
+  assert((await headers.count())>=3,'ledger must label its columns');
+  const rows=table.locator(':scope > tbody > tr');
+  assert((await rows.count())>0,'test ledger must contain actual sample records');
+  assert(await rows.evaluateAll(rs=>rs.every(r=>r.querySelector('th[scope=row]') &&
+    getComputedStyle(r).boxShadow==='none')),'name each row and do not visually turn rows back into floating cards');
+  assert.equal(await panel.locator('article.record').count(),0,'entry cards cannot replace ledger table rows');
+  return table;
 }
 async function settleProject(p, heading) {
   await p.getByRole('heading', exact(heading)).waitFor();
@@ -128,24 +145,39 @@ async function main() {
         tabs.map((_,j)=> j===selected ? 0 : -1));
     }
 
-    await button(p,'＋ 登记条目').click();
+    await button(p,'登记条目').click();
     await dialog.getByLabel('名称（必填）').fill('合成采集模块');
     await dialog.getByLabel('数量').fill('2');
+    await dialog.getByLabel('单价').fill('123.45');
     await save();
     await dialog.waitFor({state:'hidden'});
     await text(p,'合成采集模块').waitFor();
     await focused(p,p.getByRole('tab',exact('设备与服务')));
+    const equipment=await ledger(p,'设备与服务');
+    const numerical=equipment.locator('tbody .ledger-num .ledger-cell');
+    const amounts=await numerical.evaluateAll(ns=>ns.map(n=>[n.textContent.trim(),getComputedStyle(n).textAlign]));
+    assert(amounts.some(([content])=>content==='2'));
+    assert(amounts.some(([content])=>content.includes('123.45')));
+    assert(amounts.every(([,a])=>a==='right'||a==='end'),'numeric ledger cells must align to the right');
+    const editEquipment=button(equipment,'编辑');
+    await editEquipment.focus();
+    await p.keyboard.press('Enter');
+    await dialog.waitFor();
+    await close();
+    await focused(p,editEquipment);
 
     await chooseTab(p,'待办');
     await p.getByText(/暂无待办/).waitFor();
-    await button(p,'＋ 新建待办').click();
+    await button(p,'新建待办').click();
     await dialog.getByLabel('待办标题（必填）').fill('演示交付核对');
     await save();
     await dialog.waitFor({state:'hidden'});
     await text(p,'演示交付核对').waitFor();
-    await focused(p,button(p,'＋ 新建待办'));
+    await focused(p,button(p,'新建待办'));
     await button(p,'标为完成').click();
     await text(p,'待办已完成。').waitFor();
+    const taskLedger=await ledger(p,'待办');
+    assert(await button(taskLedger,'重新打开').isVisible());
 
     const materialPath = '**/api/projects/*/materials?*';
     const fail = r => r.abort('failed');
@@ -155,7 +187,7 @@ async function main() {
     await p.unroute(materialPath,fail);
     await button(p,'重试').click();
     await p.getByText(/暂无项目材料/).waitFor();
-    await button(p,'↑ 上传材料').click();
+    await button(p,'上传材料').click();
     await dialog.locator('input[type=file]').setInputFiles({
       name:'合成材料.txt',mimeType:'text/plain',buffer:Buffer.from('offline fixture'),
     });
@@ -163,9 +195,13 @@ async function main() {
     await button(dialog,'上传').click();
     await text(p,'材料已保存。').waitFor();
     await text(p,'合成材料.txt').waitFor();
-    await focused(p,button(p,'↑ 上传材料'));
+    await focused(p,button(p,'上传材料'));
     await p.getByRole('searchbox',exact('搜索材料')).fill('不会存在的词');
     await p.getByText(/没有符合条件的材料/).waitFor();
+    await p.getByRole('searchbox',exact('搜索材料')).fill('');
+    await text(p,'合成材料.txt').waitFor();
+    const materialLedger=await ledger(p,'项目材料');
+    assert(await materialLedger.getByRole('link',exact('下载')).isVisible());
 
     await chooseTab(p,'模板与绑定');
     await p.getByText(/上传模板后即可识别标记/).waitFor();
@@ -178,7 +214,7 @@ async function main() {
       await p.getByRole('link', exact(sample)).click();
       const file=path.join(tmp,'template-'+postfix+'.'+kind);
       await (await dl).saveAs(file);
-      await button(p,'↑ 上传模板').click();
+      await button(p,'上传模板').click();
       await dialog.locator('input[type=file]').setInputFiles(file);
       await button(dialog,'上传并识别').click();
       await text(p,'模板已存入本机库。').waitFor();
@@ -229,11 +265,31 @@ async function main() {
       }
       archived.push([one,outputs[0]],[two,outputs[1]]);
     }
+    const outputLedger=await ledger(p,'直出与归档');
+    const summary=outputLedger.locator('summary').first();
+    await summary.focus();
+    await p.keyboard.press('Enter');
+    assert.equal(await summary.locator('..').evaluate(n=>n.open),true,'output receipt digest keyboard toggle');
+    await p.keyboard.press('Enter');
+    assert.equal(await summary.locator('..').evaluate(n=>n.open),false);
 
     // A large viewport and pocket-width can browse the same persisted project.
     for(const width of [390,320]) {
       await p.setViewportSize({width,height:844});
-      for(const name of tabs) await chooseTab(p,name);
+      for(const name of tabs) {
+        await chooseTab(p,name);
+        if(ledgers[name]) {
+          const table=await ledger(p,name);
+          const action=table.locator('tbody :is(button,a)').first();
+          await action.focus();
+          await focused(p,action);
+          assert(await action.evaluate(n=>{
+            const r=n.getBoundingClientRect();
+            return r.width>0 && r.left>=-.5 && r.right<=innerWidth+.5;
+          }), 'narrow ledger actions must fit horizontally when focused: '+name);
+          await widthFits(p);
+        }
+      }
       const nav = p.getByRole('tablist');
       assert(await nav.evaluate(node =>
         node.scrollWidth <= node.clientWidth &&
@@ -260,7 +316,7 @@ async function main() {
 
     assert.deepEqual(errors,[], 'unexpected browser errors');
     assert.deepEqual(external,[], 'attempted network traffic outside loopback app');
-    console.log('Promaga browser verified: 6 tabs at 1440/390/320px, keyboard/focus, input validation, empty/loading/retry, material, tasks, DOCX/XLSX consent and archive.');
+    console.log('Promaga browser verified: 6 tabs and 4 semantic ledgers at 1440/390/320px, keyboard/focus, input validation, empty/loading/retry, material, tasks, DOCX/XLSX consent and archive.');
   } finally {
     if(browser) await browser.close();
     if(server && server.exitCode===null && server.signalCode===null) {

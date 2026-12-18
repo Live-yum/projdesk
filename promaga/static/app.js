@@ -30,7 +30,6 @@ const link=(caption,href)=>el('a',{cls:'button',href},caption);
 const section=(...content)=>el('section',{cls:'panel'},content);
 const empty=t=>el('p',{cls:'empty'},t);
 const note=t=>el('p',{cls:'help'},t);
-const tag=t=>el('span',{cls:'tag'},t);
 function select(name,options,value){
  const node=el('select',{name});
  for(const [v,label] of options)node.append(el('option',{value:v},label));
@@ -68,7 +67,7 @@ function updateProjectHighlight(){
  for(const node of $('projects').querySelectorAll('button[data-project]'))
   node.setAttribute('aria-current',String(node.dataset.project===s.detail?.id));
 }
-function mountCollection({list,pager,key,endpoint,controls,draw,emptyText,options={},extra=()=>({})}){
+function mountCollection({list,pager,key,endpoint,controls,draw,emptyText,options={},extra=()=>({}),placeholder=empty}){
  const status=el('p',{cls:'collection-status',role:'status',tabindex:-1});
  const previous=b('上一页',()=>request(options.page-1,true),'small');
  const next=b('下一页',()=>request(options.page+1,true),'small');
@@ -105,13 +104,13 @@ function mountCollection({list,pager,key,endpoint,controls,draw,emptyText,option
    const last=Math.max(1,Math.ceil(total/size));
    if(page>last)return request(last,focus);
    options.page=data.page;
-   list.replaceChildren(...(rows.length?rows.map(draw):[empty(emptyText(options))]));
+   list.replaceChildren(...(rows.length?rows.map(draw):[placeholder(emptyText(options))]));
    status.textContent=total?'第 '+options.page+' / '+last+' 页 · 共 '+total+' 条':'共 0 条';
    previous.disabled=options.page<=1;next.disabled=options.page>=last;
    if(focus)status.focus({preventScroll:true});
   }catch(error){
    if(!allowed()||stamp!==generation||error.name==='AbortError')return;
-   list.replaceChildren(empty('未能读取列表。'));
+   list.replaceChildren(placeholder('未能读取列表。'));
    status.textContent=error.message;retry.hidden=false;
   }finally{
    if(allowed()&&stamp===generation)list.setAttribute('aria-busy','false');
@@ -152,17 +151,41 @@ async function loadProject(id,keepTab=false){
 async function refreshList(){
  await projectList.reload();
 }
-function projectCollection(p,key,controls,draw,emptyText,extra){
+const ledgerColumns={
+ items:[['名称','name'],['类别','text'],['数量','num'],['单价','num'],['操作','actions']],
+ tasks:[['待办事项','name'],['办理方','text'],['截止日期','date'],['状态','status'],['操作','actions']],
+ materials:[['文件名','name'],['分类','text'],['归属','text'],['操作','actions']],
+ outputs:[['成品文件','name'],['格式','text'],['生成时间','date'],['操作','actions']],
+};
+function makeLedger(key,title){
+ const columns=ledgerColumns[key];
+ const body=el('tbody',{role:'rowgroup'});
+ const head=el('thead',{role:'rowgroup'},el('tr',{role:'row'},columns.map(([label,kind])=>
+  el('th',{scope:'col',role:'columnheader',cls:'ledger-'+kind},label))));
+ const table=el('table',{cls:'ledger-table ledger-'+key,role:'table','aria-label':title},head,body);
+ const placeholder=message=>el('tr',{cls:'ledger-placeholder',role:'row'},
+  el('td',{colspan:columns.length,role:'cell'},empty(message)));
+ return {table,body,placeholder};
+}
+function ledgerRow(key,cells,extra=''){
+ return el('tr',{cls:'record ledger-row'+(extra?' '+extra:''),role:'row'},ledgerColumns[key].map(([label,kind],i)=>
+  el(i?'td':'th',{scope:i?undefined:'row',role:i?'cell':'rowheader',cls:'ledger-'+kind,'data-label':i&&kind!=='actions'?label:undefined},
+   i&&kind!=='actions'?el('span',{cls:'mobile-cell-label','aria-hidden':'true'},label):null,
+   el('div',{cls:'ledger-cell'},cells[i]??'—'))));
+}
+const ledgerSection=(...content)=>el('section',{cls:'panel ledger-view'},content);
+const ledgerActions=(...content)=>el('div',{cls:'actions'},content);
+function projectCollection(p,key,title,controls,draw,emptyText,extra){
  const name=p.id+'/'+key;
  const options=scopedFilters.get(name)||{page:1};
  scopedFilters.delete(name);scopedFilters.set(name,options);
  if(scopedFilters.size>36)scopedFilters.delete(scopedFilters.keys().next().value);
- const list=el('div',{cls:'stack'}),pager=el('div',{cls:'collection-page'});
- const controller=mountCollection({list,pager,key,endpoint:'/api/projects/'+idPath(p.id)+'/'+key,
-   options,controls,draw,emptyText,extra});
+ const {table,body,placeholder}=makeLedger(key,title),pager=el('div',{cls:'collection-page'});
+ const controller=mountCollection({list:body,pager,key,endpoint:'/api/projects/'+idPath(p.id)+'/'+key,
+   options,controls,draw,emptyText,extra,placeholder});
  activeCollection=controller;
  queueMicrotask(()=>controller.reload());
- return {list,pager,reload:controller.reload};
+ return {list:table,pager,reload:controller.reload};
 }
 async function refreshTemplates(){
  const {templates}=await api('/api/templates');s.templates=templates;
@@ -171,9 +194,9 @@ async function refreshTemplates(){
 function render(){
  activeCollection?.cancel();activeCollection=null;
  const view=$('view');view.setAttribute('aria-busy','false');
- if(!s.detail){view.replaceChildren(el('section',{cls:'hero empty-stage'},
-  el('p',{cls:'kicker'},'本地项目管理'),el('h1',{},'项目资料与模板直出'),
-  el('p',{},'创建项目，集中维护甲乙方与设备服务资料。上传自己的 Word 或 Excel 模板，绑定字段后生成独立归档。'),
+ if(!s.detail){view.replaceChildren(el('section',{cls:'empty-stage'},
+  el('h1',{},'项目资料与模板直出'),
+  el('p',{},'每个项目集中保存设备、服务、待办和材料。用自己的 Word 或 Excel 模板生成归档文件。'),
   b('创建项目',()=>openProject(), 'primary')));return;}
  const p=s.detail;
  const bar=el('div',{cls:'tabs',role:'tablist','aria-label':'项目功能'});
@@ -185,11 +208,11 @@ function render(){
       if(next===undefined)return;e.preventDefault();s.tab=keys[next];flash('');render();resetFocus();
     }}},tabLabels[key]);bar.append(tab);
  }
- const partiesLine=[['甲方',p.party_a],['乙方',p.party_b]].filter(([,value])=>value);
- view.replaceChildren(el('section',{cls:'hero'},el('div',{cls:'project-eyebrow'},el('p',{cls:'kicker'},'项目工作台'),
-    p.code&&el('span',{cls:'project-code'},p.code)),el('div',{cls:'project-heading'},el('h1',{},p.name),tag(statusLabels[p.status]||p.status)),
-   partiesLine.length?el('dl',{cls:'project-parties'},partiesLine.map(([label,value])=>
-     el('div',{},el('dt',{},label),el('dd',{},value)))):null,bar),
+ view.replaceChildren(el('header',{cls:'project-heading'},
+   el('h1',{},p.name),
+   el('div',{cls:'project-meta'},p.code&&el('span',{cls:'project-code'},p.code),
+     el('span',{cls:'project-state'},statusLabels[p.status]||p.status))),
+  bar,
   el('div',{role:'tabpanel',id:'work-panel','aria-labelledby':'tab-'+s.tab,tabindex:0},
    ({project:showProject,items:showItems,tasks:showTasks,materials:showMaterials,templates:showTemplates,outputs:showOutputs})[s.tab](p)));
 }
@@ -214,12 +237,16 @@ dlg.addEventListener('close',()=>{if(dialogOwner?.isConnected)dialogOwner.focus(
 dlg.addEventListener('cancel',e=>{if($('dialog-save').disabled)e.preventDefault();});
 function projectPayload(p){return Object.fromEntries([...baseFields.map(([k])=>[k,p[k]??'']),['fields',p.fields||{}],['items',p.items||[]]]);}
 function showProject(p){
+ const details=baseFields.filter(([key])=>!['name','code','status','notes'].includes(key));
+ const custom=Object.entries(p.fields||{});
  return [section(el('div',{cls:'toolbar'},el('h2',{},'项目档案'),b('编辑基础信息',()=>openProject(p),'primary')),
- el('dl',{cls:'readout'},baseFields.filter(([key])=>!['name','status'].includes(key)).map(([k,label])=>
-  el('div',{cls:'metric'+(k==='notes'?' metric-wide':k==='amount'?' metric-amount':'')},el('dt',{},label),el('dd',{},p[k]||'—'))))),
+   el('dl',{cls:'definition-sheet'},details.map(([key,label])=>
+     el('div',{cls:'definition-row'},el('dt',{},label),el('dd',{cls:key==='amount'||key==='date'?'numeric':null},p[key]||'—')))),
+   el('div',{cls:'project-notes'},el('h3',{},'备注'),p.notes?el('p',{},p.notes):empty('尚无备注。'))),
  section(el('div',{cls:'toolbar'},el('h2',{},'自定义字段'),b('添加自定义字段',()=>openProject(p,true))),
- Object.keys(p.fields||{}).length?el('div',{cls:'stack'},Object.entries(p.fields).map(([k,v])=>
-   el('div',{cls:'record row-head'},el('code',{},'{{'+k+'}}'),el('span',{},v||'—')))):empty('可在编辑项目时增加保修期、交付地点等字段。'))];
+   custom.length?el('dl',{cls:'definition-sheet'},custom.map(([key,value])=>
+     el('div',{cls:'definition-row'},el('dt',{},el('code',{},'{{'+key+'}}')),el('dd',{},value||'—')))):
+     empty('可以添加交付地点、保修期等字段，供模板绑定使用。'))];
 }
 function openProject(p,focusCustom=false){
  const draft=projectPayload(p||{status:'planning'}), custom=el('div',{cls:'stack wide'});
@@ -248,14 +275,19 @@ function openProject(p,focusCustom=false){
 }
 function showItems(p){
  const items=p.items||[];
- return section(el('div',{cls:'toolbar'},el('h2',{},'设备与服务明细'),b('＋ 登记条目',()=>openItem(p),'primary')),
- items.length?el('div',{cls:'stack'},items.map((item,i)=>el('article',{cls:'record'},
-  el('div',{cls:'row-head'},el('div',{},tag(itemType[item.type]||item.type),' ',el('strong',{},item.name)),
-    el('div',{cls:'actions'},b('编辑',()=>openItem(p,i),'small'), b('移除',e=>busy(e.currentTarget,async()=>{
-     if(!window.confirm('从项目中移除此条目？已生成文件不受影响。'))return;
-     await saveItems(p,items.filter((_,j)=>j!==i));flash('条目已移除。');
-    }),'small danger'))),note([item.spec,[item.quantity,item.unit].filter(Boolean).join(' '),item.unit_price&&'单价 '+item.unit_price,item.notes].filter(Boolean).join('　｜　')))))
- :empty('设备资产、安装、巡检和售后服务都可以登记在这里。'));
+ const title='设备与服务明细';
+ const {table,body,placeholder}=makeLedger('items',title);
+ body.append(...(items.length?items.map((item,i)=>ledgerRow('items',[
+  [el('strong',{},item.name),item.spec?el('p',{cls:'ledger-meta'},item.spec):null,
+   item.notes?el('p',{cls:'ledger-note'},item.notes):null],
+  itemType[item.type]||item.type,
+  [item.quantity,item.unit].filter(Boolean).join(' ')||'—',item.unit_price||'—',
+  ledgerActions(b('编辑',()=>openItem(p,i),'small'),b('移除',e=>busy(e.currentTarget,async()=>{
+   if(!window.confirm('从项目中移除此条目？已生成文件不受影响。'))return;
+   await saveItems(p,items.filter((_,j)=>j!==i));flash('条目已移除。');
+  }),'small danger')),
+ ])):[placeholder('暂无设备或服务。')]));
+ return ledgerSection(el('div',{cls:'toolbar'},el('h2',{},title),b('登记条目',()=>openItem(p),'primary')),table);
 }
 async function saveItems(p,items){
  await api('/api/projects/'+idPath(p.id),{...projectPayload(p),items},'PUT');
@@ -285,16 +317,17 @@ async function encode(file){
  });
 }
 function showMaterials(p){
+ const title='项目材料';
  const q=input('material-search','',{type:'search',maxlength:120,placeholder:'文件名或分类'});
  const party=select('material-party',[['','全部归属'],...Object.entries(parties)]);
- const files=projectCollection(p,'materials',{q,party},m=>el('article',{cls:'record row-head'},
-  el('div',{},el('strong',{},m.name),note([parties[m.party],m.category].filter(Boolean).join(' · '))),
-  el('div',{cls:'actions'},link('下载','/api/materials/'+idPath(m.id)+'/download'),b('移除',e=>busy(e.currentTarget,async()=>{
+ const files=projectCollection(p,'materials',title,{q,party},m=>ledgerRow('materials',[
+  el('strong',{},m.name),m.category||'—',parties[m.party]||'—',
+  ledgerActions(link('下载','/api/materials/'+idPath(m.id)+'/download'),b('移除',e=>busy(e.currentTarget,async()=>{
    if(!window.confirm('移除此项目材料？'))return;
    await api('/api/materials/'+idPath(m.id)+'/remove',{});await files.reload();flash('材料已移除。');
-  }),'small danger'))),f=>f.q||f.party?'没有符合条件的材料。':'暂无项目材料。');
- return section(el('div',{cls:'toolbar'},el('h2',{},'项目材料'),b('↑ 上传材料',()=>openMaterial(p,files.reload),'primary')),
-  note('可按合同、清单、验收、图纸等类型归类。上传只归档，不在此处执行或预览文件。'),
+  }),'small danger')),
+ ]),f=>f.q||f.party?'没有符合条件的材料。':'暂无项目材料。');
+ return ledgerSection(el('div',{cls:'toolbar'},el('h2',{},title),b('上传材料',()=>openMaterial(p,files.reload),'primary')),
   el('div',{cls:'collection-filters'},field('搜索材料',q),field('材料归属',party)),files.list,files.pager);
 }
 function openMaterial(p,reload){
@@ -330,29 +363,30 @@ function openTask(p,task,reload){
   });
 }
 function showTasks(p){
+ const title='项目待办';
  const q=input('task-search','',{type:'search',maxlength:120,placeholder:'待办标题或备注'});
  const state=select('task-state',[['all','全部待办'],['open','未完成'],['done','已完成'],['overdue','已逾期'],['week','未来 7 天']]);
- const tasks=projectCollection(p,'tasks',{q,state},task=>{
+ const tasks=projectCollection(p,'tasks',title,{q,state},task=>{
   const due=task.due_date;
   const late=!task.done&&due&&due<browserDate();
-  return el('article',{cls:'record task-record'},
-   el('div',{cls:'row-head'},el('div',{},el('strong',{},task.title),' ',
-    el('span',{cls:'tag'+(late?' task-late':'')},task.done?'已完成':late?'已逾期':'待完成')),
-    el('div',{cls:'actions'},
-     b(task.done?'重新打开':'标为完成',e=>busy(e.currentTarget,async()=>{
-      await saveTask(p,task,{...taskInput(task),done:!task.done});await tasks.reload();flash(task.done?'待办已重新打开。':'待办已完成。');
-     }),'small'),
-     b('编辑',()=>openTask(p,task,tasks.reload),'small'),
-     b('移除',e=>busy(e.currentTarget,async()=>{
-      if(!window.confirm('移除此待办？'))return;
-      await api(taskPath(p,task)+'/remove',{expected_revision:task.revision});await tasks.reload();flash('待办已移除。');
-     }),'small danger'))),
-   note([parties[task.party]||task.party,due?'截止 '+due:'无截止日期'].join(' · ')),
-   task.notes?el('p',{cls:'task-notes'},task.notes):null);
+  return ledgerRow('tasks',[
+   [el('strong',{},task.title),task.notes?el('p',{cls:'ledger-note task-notes'},task.notes):null],
+   parties[task.party]||task.party,due?el('time',{datetime:due},due):'—',
+   el('span',{cls:late?'task-late':undefined},task.done?'已完成':late?'已逾期':'待完成'),
+   ledgerActions(
+    b(task.done?'重新打开':'标为完成',e=>busy(e.currentTarget,async()=>{
+     await saveTask(p,task,{...taskInput(task),done:!task.done});await tasks.reload();flash(task.done?'待办已重新打开。':'待办已完成。');
+    }),'small'),
+    b('编辑',()=>openTask(p,task,tasks.reload),'small'),
+    b('移除',e=>busy(e.currentTarget,async()=>{
+     if(!window.confirm('移除此待办？'))return;
+     await api(taskPath(p,task)+'/remove',{expected_revision:task.revision});await tasks.reload();flash('待办已移除。');
+    }),'small danger')),
+  ],'task-record');
  },f=>f.q||f.state&&f.state!=='all'?'没有符合条件的待办。':'暂无待办。',()=>({today:browserDate()}));
- return section(el('div',{cls:'toolbar'},el('h2',{},'项目待办'),b('＋ 新建待办',()=>openTask(p,null,tasks.reload),'primary')),
-  note('例如收取甲方资料、跟进设备到货或准备验收。逾期与未来 7 天按浏览器的本地日期，以未完成项计算；未来 7 天含今天。'),
-  el('div',{cls:'collection-filters'},field('搜索待办',q),field('待办状态',state)),tasks.list,tasks.pager);
+ return ledgerSection(el('div',{cls:'toolbar'},el('h2',{},title),b('新建待办',()=>openTask(p,null,tasks.reload),'primary')),
+  el('div',{cls:'collection-filters'},field('搜索待办',q),field('待办状态',state)),tasks.list,tasks.pager,
+  note('逾期和未来 7 天按本机日期，仅含未完成待办。'));
 }
 function templateSelect(title,onChange){
  const options=s.templates.map(t=>[t.id,t.name+' · '+kindTitle(t.kind)]);
@@ -423,12 +457,13 @@ function bindingFieldEditor(initial,sources,counts){
 }
 function showTemplates(p){
  const t=s.templates.find(x=>x.id===s.templateId);
- const intro=section(el('div',{cls:'toolbar'},el('div',{},el('h2',{},'模板库'),note('模板和绑定可在多个项目中复用。')),
-  b('↑ 上传模板',templateUpload,'primary')),el('div',{cls:'actions'},link('下载 Word 示例','/api/samples/docx'),link('下载 Excel 示例','/api/samples/xlsx')));
- if(!t)return [intro,section(empty('上传模板后即可识别标记、查看位置并设置绑定。'))];
- intro.append(el('hr',{cls:'divider'}),templateSelect('当前模板',()=>render()));
- if(!t.markers?.length)return [intro,section(empty('没有识别到标记。请在模板中输入形如 {{项目名称}} 的文字后重新上传。'))];
- const bindingForm=el('form',{cls:'stack'});
+ const intro=ledgerSection(el('div',{cls:'toolbar'},el('h2',{},'模板库'),b('上传模板',templateUpload,t?.markers?.length?'':'primary')));
+ const examples=el('div',{cls:'actions template-examples'},link('下载 Word 示例','/api/samples/docx'),link('下载 Excel 示例','/api/samples/xlsx'));
+ const chooser=el('div',{cls:'template-chooser'},t?templateSelect('当前模板',()=>render()):null,examples);
+ intro.append(chooser);
+ if(!t){intro.append(empty('上传模板后即可识别标记、查看位置并设置绑定。'));return intro;}
+ if(!t.markers?.length){intro.append(empty('没有识别到标记。请在模板中输入形如 {{项目名称}} 的文字后重新上传。'));return intro;}
+ const bindingForm=el('form',{cls:'binding-ledger'});
  const lines=[],sources=allSources(p,t);
  const counts={equipment:0,service:0,items:(p.items||[]).length};
  for(const item of p.items||[])if(item.type==='equipment'||item.type==='service')counts[item.type]++;
@@ -437,7 +472,7 @@ function showTemplates(p){
   const alias=baseFields.find(([,label])=>label===m.key)?.[0];
   const types=[['','请选择绑定方式'],...Object.entries(boundKinds)];
   const mode=select('',types,current?.kind||(alias?'field':''));
-  const destination=el('div');
+  const destination=el('div',{cls:'binding-value'});
   let value=null,sourceEditor=null,fixedText=current?.value||'';
   function refresh(){
    destination.replaceChildren();
@@ -450,25 +485,25 @@ function showTemplates(p){
   }
   mode.required=true;mode.onchange=refresh;refresh();
   const areas=el('details',{},el('summary',{},'查看位置（'+m.locations.length+'）'),el('ul',{},m.locations.map(x=>el('li',{},x))));
-  bindingForm.append(el('article',{cls:'record binding'},el('div',{},el('code',{},'{{'+m.key+'}}'),areas),field('绑定方式',mode),destination));
+  bindingForm.append(el('div',{cls:'record binding',role:'group','aria-label':'标记 '+m.key},el('div',{cls:'binding-marker'},el('code',{},'{{'+m.key+'}}'),areas),field('绑定方式',mode),destination));
   lines.push([m.key,()=>({kind:mode.value,...(mode.value==='field'?{source:sourceEditor.value()}:mode.value==='fixed'?{value:value.value}:{})})]);
  }
- const submit=el('button',{type:'submit',cls:'primary'},'保存绑定');bindingForm.append(el('div',{cls:'actions'},submit));
+ const submit=el('button',{type:'submit',cls:'primary'},'保存绑定');bindingForm.append(el('div',{cls:'actions binding-submit'},submit));
  bindingForm.onsubmit=e=>{e.preventDefault();void busy(submit,async()=>{
   await api('/api/templates/'+idPath(t.id)+'/bindings',{expected_revision:t.revision,bindings:Object.fromEntries(lines.map(([k,read])=>[k,read()]))},'PUT');
   await refreshTemplates();render();flash('模板绑定已保存。');
  });};
- return [intro,section(el('div',{cls:'toolbar'},el('h2',{},'标记与绑定'),tag(t.markers.length+' 个标记')),
-  note('用字段绑定重复引用同一信息；无需填写的标记选择「留空手写」。Excel 的签名标记请独占一个单元格。'),bindingForm)];
+ return [intro,ledgerSection(el('div',{cls:'toolbar'},el('h2',{},'标记与绑定'),el('span',{cls:'ledger-meta'},t.markers.length+' 个标记')),
+  note('用同一绑定可直接生成不同项目的文件。Excel 签名标记须独占一个单元格。'),bindingForm)];
 }
 function showOutputs(p){
  const t=s.templates.find(x=>x.id===s.templateId);
 
- const compose=section(el('div',{cls:'toolbar'},el('h2',{},'从项目直出')),
- note('每次生成保存一份独立文件。以后修改项目信息、模板或绑定，不会改变已归档的成品。'));
+ const compose=ledgerSection(el('div',{cls:'toolbar'},el('h2',{},'从项目直出')),
+ note('每次生成单独归档，不覆盖已有文件。'));
  if(!t)compose.append(empty('请先在模板与绑定页上传模板。'),b('前往模板与绑定',()=>{s.tab='templates';render();resetFocus();}));
  else{
-  const gen=el('form',{cls:'stack'});gen.append(templateSelect('选择模板',()=>render()));
+  const gen=el('form',{cls:'stack generation-form'});gen.append(templateSelect('选择模板',()=>render()));
   const missing=(t.markers||[]).filter(m=>!t.bindings?.[m.key]).map(m=>m.key);
   if(missing.length){gen.append(note('尚未配置：'+missing.join('、')),b('前往设置绑定',()=>{s.tab='templates';render();resetFocus();}));}
   else{
@@ -502,12 +537,16 @@ function showOutputs(p){
  }
  const q=input('output-search','',{type:'search',maxlength:120,placeholder:'文件名或模板名'});
  const kind=select('output-kind',[['','全部格式'],['docx','Word · DOCX'],['xlsx','Excel · XLSX']]);
- const history=projectCollection(p,'outputs',{q,kind},o=>el('article',{cls:'record row-head'},
-  el('div',{},el('strong',{},o.name),note([o.template_name,o.template_revision&&'模板版本 '+o.template_revision,dateLabel(o.created_at)].filter(Boolean).join(' · ')),
-   o.sha256?el('details',{},el('summary',{},'校验摘要'),el('code',{},o.sha256)):null),
-  el('div',{cls:'actions'},el('a',{cls:'button',id:'download-'+o.id,href:'/api/outputs/'+idPath(o.id)+'/download'},'下载成品'),
-    link('生成凭据','/api/outputs/'+idPath(o.id)+'/receipt'))),f=>f.q||f.kind?'没有符合条件的成品。':'暂无成品文件。');
- const archive=section(el('div',{cls:'toolbar'},el('h2',{},'生成记录')),
+ const title='生成记录';
+ const history=projectCollection(p,'outputs',title,{q,kind},o=>ledgerRow('outputs',[
+  [el('strong',{},o.name),note([o.template_name,o.template_revision&&'模板版本 '+o.template_revision].filter(Boolean).join(' · ')),
+   o.sha256?el('details',{},el('summary',{},'校验摘要'),el('code',{},o.sha256)):null],
+  o.kind==='docx'?'Word':o.kind==='xlsx'?'Excel':o.kind||'—',
+  o.created_at?el('time',{datetime:o.created_at},dateLabel(o.created_at)):'—',
+  ledgerActions(el('a',{cls:'button',id:'download-'+o.id,href:'/api/outputs/'+idPath(o.id)+'/download'},'下载成品'),
+    link('生成凭据','/api/outputs/'+idPath(o.id)+'/receipt')),
+ ]),f=>f.q||f.kind?'没有符合条件的成品。':'暂无成品文件。');
+ const archive=ledgerSection(el('div',{cls:'toolbar'},el('h2',{},title)),
   el('div',{cls:'collection-filters'},field('搜索成品',q),field('成品格式',kind)),history.list,history.pager);
  return [compose,archive];
 }

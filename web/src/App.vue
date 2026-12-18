@@ -13,6 +13,8 @@ const icons = { project: AppstoreOutlined, items: InboxOutlined, tasks: CheckSqu
   materials: FolderOpenOutlined, templates: FileTextOutlined, outputs: CloudDownloadOutlined }
 const shortcuts = ['tasks','materials','templates','outputs']
 const indexOpen = ref(false)
+const indexToggle = ref()
+const indexPanel = ref()
 
 const localView = loader => defineAsyncComponent({
   loader,
@@ -67,7 +69,7 @@ const formRef = ref()
 const draft = ref({})
 const custom = ref([])
 const focusCustom = ref(false)
-let editorOwner, nextCustomId = 0
+let editorOwner, editorProjectId, nextCustomId = 0
 
 function notice(message, error=false) {
   if (typeof message === 'object' && message) ({message,error=false} = message)
@@ -118,11 +120,32 @@ async function loadProject(id,{keepTab=false}={}) {
     if (ctl !== detailController) return
     project.value = data.project
     if (!keepTab) tab.value = 'project'
+    return true
   } catch (e) {
     if (ctl === detailController && e.name !== 'AbortError') notice(errText(e),true)
   } finally {
     if (ctl === detailController) detailBusy.value = false
   }
+}
+function canCollapseIndex() {
+  return Boolean(indexOpen.value && indexToggle.value?.getClientRects().length)
+}
+async function selectProject(id) {
+  if (!(await loadProject(id)) || !canCollapseIndex()) return
+  // Keep the mobile index and its focused row usable until the new project is read.
+  const restoreFocus = indexPanel.value?.contains(document.activeElement)
+  indexOpen.value = false
+  if (restoreFocus) {
+    await nextTick()
+    document.getElementById('tab-project')?.focus({preventScroll:true})
+  }
+}
+function closeIndexOnEscape(event) {
+  if (event.defaultPrevented || !canCollapseIndex() ||
+      event.target?.closest('[role="combobox"][aria-expanded="true"]')) return
+  event.preventDefault()
+  indexOpen.value = false
+  indexToggle.value?.focus({preventScroll:true})
 }
 async function reloadProject() {
   if (project.value?.id) await loadProject(project.value.id,{keepTab:true})
@@ -148,6 +171,7 @@ function addField(name='', value='', focus=false) {
 }
 function editProject(p,customOnly=false) {
   editorOwner = document.activeElement
+  editorProjectId = p?.id ?? null
   editing.value = Boolean(p); editorError.value = ''
   draft.value = Object.fromEntries(baseFields.map(([key]) => [key,p?.[key] ?? (key==='status'?'planning':'')]))
   custom.value = []
@@ -177,7 +201,14 @@ async function saveProject() {
   try {
     const keys=custom.value.map(x => x.name.trim())
     if(keys.some(x => !x) || new Set(keys).size !== keys.length) throw Error('自定义字段名不能为空或重复。')
-    const {id,items=[]}=editing.value && project.value ? project.value : {}
+    const id=editorProjectId
+    if (id && project.value?.id !== id) {
+      throw Error('当前项目已切换，未保存这份草稿。请关闭窗口并在要修改的项目中重新打开编辑。')
+    }
+    if (id && detailBusy.value) {
+      throw Error('项目仍在读取，请等当前项目切换完成后再保存。')
+    }
+    const items=id ? (project.value.items ?? []) : []
     const body=Object.fromEntries(baseFields.map(([key]) => [key,String(draft.value[key] ?? '').trim()]))
     body.fields=Object.fromEntries(custom.value.map((entry,i) => [keys[i],String(entry.value ?? '')]))
     body.items=items
@@ -236,17 +267,17 @@ onBeforeUnmount(() => { clearTimeout(timer);listController?.abort();detailContro
         <div v-if="project" class="tabs" role="tablist" aria-label="项目功能">
           <button v-for="([key,label],index) in tabs" :id="'tab-'+key" :key="key" type="button" role="tab" :aria-selected="String(tab===key)" :tabindex="tab===key?0:-1" aria-controls="work-panel" @click="changeTab(key)" @keydown="handleTabKeys($event,index)"><component :is="icons[key]" aria-hidden="true" />{{label}}</button>
         </div>
-        <button type="button" v-if="project" class="index-toggle" :aria-expanded="indexOpen" aria-controls="index" @click="indexOpen=!indexOpen">
+        <button type="button" v-if="project" ref="indexToggle" class="index-toggle" :aria-expanded="indexOpen" aria-controls="index" @click="indexOpen=!indexOpen">
           <FolderOutlined aria-hidden="true" /> 切换项目 <DownOutlined aria-hidden="true" />
         </button>
-        <div id="index" :class="{expanded:indexOpen || !project}">
+        <div id="index" ref="indexPanel" :class="{expanded:indexOpen || !project}" @keydown.esc="closeIndexOnEscape">
           <div class="aside-head"><h2>项目索引</h2><span>{{pager.total}}</span></div>
           <div class="collection-filters project-filters">
             <label class="field" for="filter"><span>搜索项目</span><Input id="filter" v-model:value="search" type="search" :maxlength="120" placeholder="名称、编号或客户"><template #prefix><SearchOutlined aria-hidden="true" /></template></Input></label>
             <div class="field"><label for="project-status">项目状态</label><Select id="project-status" v-model:value="statusFilter" :options="filterChoices" /></div>
           </div>
           <nav id="projects" aria-label="项目" :aria-busy="listBusy">
-            <button v-for="p in results" :key="p.id" class="project-link" :data-project="p.id" type="button" :aria-current="String(project?.id===p.id)" @click="indexOpen=false; loadProject(p.id)">
+            <button v-for="p in results" :key="p.id" class="project-link" :data-project="p.id" type="button" :aria-current="String(project?.id===p.id)" @click="selectProject(p.id)">
               <span class="project-name">{{ p.name }}</span>
               <small>{{ projectLabel(p) }}</small>
             </button>

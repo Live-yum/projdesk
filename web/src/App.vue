@@ -3,7 +3,16 @@ import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted
 import { Alert, Button, ConfigProvider, Form, FormItem, Input, Modal, Select, Spin } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
 import { api, baseFields, statusLabels, tabLabels } from './shared.js'
+import { AppstoreOutlined, InboxOutlined, CheckSquareOutlined, FolderOpenOutlined,
+  FileTextOutlined, CloudDownloadOutlined, RightOutlined, LaptopOutlined,
+  PlusOutlined, EditOutlined, SearchOutlined, FolderOutlined, DownOutlined } from '@ant-design/icons-vue'
+import ProjectArt from './ProjectArt.vue'
 import './shell.css'
+
+const icons = { project: AppstoreOutlined, items: InboxOutlined, tasks: CheckSquareOutlined,
+  materials: FolderOpenOutlined, templates: FileTextOutlined, outputs: CloudDownloadOutlined }
+const shortcuts = ['tasks','materials','templates','outputs']
+const indexOpen = ref(false)
 
 const localView = loader => defineAsyncComponent({
   loader,
@@ -17,16 +26,16 @@ const OfficeView = localView(() => import('./OfficeView.vue'))
 const nonce = document.querySelector('meta[name="promaga-style-nonce"]')?.content
 const antTheme = {
   token: {
-    colorPrimary: '#8c3b2c', colorError: '#922f34', colorText: '#26231f', colorTextSecondary: '#5c554d',
-    colorLink: '#514b44', colorLinkHover: '#712c21', colorLinkActive: '#712c21',
-    colorBgContainer: '#fffdfa', colorBgElevated: '#fffdfa', colorBorder: '#84796d', colorSplit: '#dbd5cd',
-    borderRadius: 3, controlHeight: 38, fontSize: 14,
+    colorPrimary: '#087e60', colorError: '#b32d38', colorText: '#182e32', colorTextSecondary: '#566b72',
+    colorLink: '#08765c', colorLinkHover: '#045442', colorLinkActive: '#045442',
+    colorBgContainer: '#ffffff', colorBgElevated: '#ffffff', colorBorder: '#c8d5d7', colorSplit: '#e3eaeb',
+    borderRadius: 7, controlHeight: 38, fontSize: 14,
     fontFamily: 'system-ui, "Microsoft YaHei", "PingFang SC", sans-serif',
   },
   components: {
     Button: { primaryShadow: 'none', defaultShadow: 'none', dangerShadow: 'none' },
-    Modal: { contentBg: '#fffdfa', headerBg: '#fffdfa', footerBg: '#fffdfa' },
-    Table: { headerBg: '#f1eee8', rowHoverBg: '#f1eee8', headerSplitColor: '#dbd5cd' },
+    Modal: { contentBg: '#ffffff', headerBg: '#ffffff', footerBg: '#ffffff' },
+    Table: { headerBg: '#e8f7f2', rowHoverBg: '#e8f7f2', headerSplitColor: '#e3eaeb' },
   },
 }
 const tabs = Object.entries(tabLabels)
@@ -125,7 +134,7 @@ async function changeTab(key,{focus=false}={}) {
 }
 function handleTabKeys(event,index) {
   const n=tabs.length
-  const next=({ArrowLeft:(index+n-1)%n,ArrowRight:(index+1)%n,Home:0,End:n-1})[event.key]
+  const next=({ArrowUp:(index+n-1)%n,ArrowDown:(index+1)%n,ArrowLeft:(index+n-1)%n,ArrowRight:(index+1)%n,Home:0,End:n-1})[event.key]
   if (next===undefined) return
   event.preventDefault(); void changeTab(tabs[next][0],{focus:true})
 }
@@ -208,53 +217,78 @@ onBeforeUnmount(() => { clearTimeout(timer);listController?.abort();detailContro
     <a class="skip" href="#main">跳至主要内容</a>
     <header class="mast">
       <div class="mast-inner">
-        <div class="brand"><b>Promaga</b><span>项目资料台</span></div>
-        <span class="local-label">本机离线工作区</span>
+        <div class="brand">
+          <svg aria-hidden="true" width="34" height="36" viewBox="0 0 34 36">
+            <path fill="#11ae82" d="M2 9 17 1l15 8-15 9z"/>
+            <path fill="#05795b" d="M2 13l13 7v15L2 28z"/>
+            <path fill="#36c99d" d="M19 20l13-7v9l-13 7z"/>
+          </svg>
+          <b>Promaga</b>
+        </div>
+        <div class="crumb">项目工作台 <RightOutlined aria-hidden="true" /> <strong>{{project ? tabLabels[tab] : '项目索引'}}</strong></div>
+        <span class="local-label"><LaptopOutlined aria-hidden="true" /> 本机工作区</span>
+        <Button id="new-project" type="primary" @click="editProject(null)"><PlusOutlined aria-hidden="true" />新建项目</Button>
       </div>
     </header>
     <div class="layout">
       <aside aria-label="项目列表">
-        <div class="aside-head"><h2>项目索引</h2><Button id="new-project" @click="editProject(null)">新建</Button></div>
-        <div class="collection-filters project-filters">
-          <label class="field" for="filter"><span>搜索项目</span><Input id="filter" v-model:value="search" type="search" :maxlength="120" placeholder="名称、编号、甲乙方或客户" /></label>
-          <div class="field"><label for="project-status">项目状态</label><Select id="project-status" v-model:value="statusFilter" :options="filterChoices" /></div>
+        <div v-if="project" class="nav-title">工作台</div>
+        <div v-if="project" class="tabs" role="tablist" aria-label="项目功能">
+          <button v-for="([key,label],index) in tabs" :id="'tab-'+key" :key="key" type="button" role="tab" :aria-selected="String(tab===key)" :tabindex="tab===key?0:-1" aria-controls="work-panel" @click="changeTab(key)" @keydown="handleTabKeys($event,index)"><component :is="icons[key]" aria-hidden="true" />{{label}}</button>
         </div>
-        <nav id="projects" aria-label="项目" :aria-busy="listBusy">
-          <button v-for="p in results" :key="p.id" class="project-link" :data-project="p.id" type="button" :aria-current="String(project?.id===p.id)" @click="loadProject(p.id)">
-            <span class="project-name">{{ p.name }}</span>
-            <small>{{ projectLabel(p) }}</small>
-          </button>
-          <p v-if="!listBusy && !listError && !results.length" class="empty">{{search || statusFilter ? '没有符合条件的项目。' : '这里还没有项目。'}}</p>
-        </nav>
-        <div class="collection-page sidebar-pagination">
-          <span class="collection-status" role="status">{{listBusy ? '正在读取…' : listError || (pager.total ? '第 '+pager.page+' / '+pages+' 页 · 共 '+pager.total+' 条' : '共 0 条')}}</span>
-          <Button v-if="listError" size="small" @click="loadList(pager.page)">重试</Button>
-          <template v-else>
-            <Button size="small" :disabled="listBusy || pager.page<=1" @click="loadList(pager.page-1)">上一页</Button>
-            <Button size="small" :disabled="listBusy || pager.page>=pages" @click="loadList(pager.page+1)">下一页</Button>
-          </template>
+        <button type="button" v-if="project" class="index-toggle" :aria-expanded="indexOpen" aria-controls="index" @click="indexOpen=!indexOpen">
+          <FolderOutlined aria-hidden="true" /> 切换项目 <DownOutlined aria-hidden="true" />
+        </button>
+        <div id="index" :class="{expanded:indexOpen || !project}">
+          <div class="aside-head"><h2>项目索引</h2><span>{{pager.total}}</span></div>
+          <div class="collection-filters project-filters">
+            <label class="field" for="filter"><span>搜索项目</span><Input id="filter" v-model:value="search" type="search" :maxlength="120" placeholder="名称、编号或客户"><template #prefix><SearchOutlined aria-hidden="true" /></template></Input></label>
+            <div class="field"><label for="project-status">项目状态</label><Select id="project-status" v-model:value="statusFilter" :options="filterChoices" /></div>
+          </div>
+          <nav id="projects" aria-label="项目" :aria-busy="listBusy">
+            <button v-for="p in results" :key="p.id" class="project-link" :data-project="p.id" type="button" :aria-current="String(project?.id===p.id)" @click="indexOpen=false; loadProject(p.id)">
+              <span class="project-name">{{ p.name }}</span>
+              <small>{{ projectLabel(p) }}</small>
+            </button>
+            <p v-if="!listBusy && !listError && !results.length" class="empty">{{search || statusFilter ? '没有符合条件的项目。' : '这里还没有项目。'}}</p>
+          </nav>
+          <div class="collection-page sidebar-pagination">
+            <span class="collection-status" role="status">{{listBusy ? '正在读取…' : listError || (pager.total ? '第 '+pager.page+' / '+pages+' 页 · 共 '+pager.total+' 条' : '共 0 条')}}</span>
+            <Button v-if="listError" size="small" @click="loadList(pager.page)">重试</Button>
+            <template v-else>
+              <Button size="small" :disabled="listBusy || pager.page<=1" @click="loadList(pager.page-1)">上一页</Button>
+              <Button size="small" :disabled="listBusy || pager.page>=pages" @click="loadList(pager.page+1)">下一页</Button>
+            </template>
+          </div>
         </div>
       </aside>
       <main id="main" tabindex="-1" :aria-busy="detailBusy || booting">
         <Alert v-if="noticeState" class="workspace-message" :type="noticeState.error?'error':'success'" :message="noticeState.message" show-icon role="status" aria-live="polite" />
         <div v-if="booting" class="initial-loading" role="status"><Spin size="small" /> 正在读取项目…</div>
         <section v-else-if="!project" class="empty-stage">
-          <h1>项目资料与模板直出</h1>
+          <ProjectArt /><h1>项目资料与模板直出</h1>
           <p>每个项目集中保存设备、服务、待办和材料。用自己的 Word 或 Excel 模板生成归档文件。</p>
           <Button type="primary" @click="editProject(null)">创建项目</Button>
         </section>
         <template v-else>
           <header class="project-heading">
-            <h1>{{project.name}}</h1>
-            <div class="project-meta"><span v-if="project.code" class="project-code">{{project.code}}</span><span class="project-state">{{statusLabels[project.status] || project.status}}</span></div>
+            <ProjectArt /><h1>{{project.name}}</h1>
+            <div class="project-meta"><span v-if="project.code" class="project-code">项目编号　{{project.code}}</span><span :data-status="project.status" class="project-state">{{statusLabels[project.status] || project.status}}</span></div>
           </header>
-          <div class="tabs" role="tablist" aria-label="项目功能">
-            <button v-for="([key,label],index) in tabs" :id="'tab-'+key" :key="key" type="button" role="tab" :aria-selected="String(tab===key)" :tabindex="tab===key?0:-1" aria-controls="work-panel" @click="changeTab(key)" @keydown="handleTabKeys($event,index)">{{label}}</button>
-          </div>
           <div id="work-panel" role="tabpanel" :aria-labelledby="'tab-'+tab" tabindex="0">
             <template v-if="tab==='project'">
+              <section class="panel quick">
+                <h2>快捷入口</h2>
+                <div class="quick-links">
+                  <button v-for="key in shortcuts" :key="key" type="button" :class="key" @click="changeTab(key,{focus:true})">
+                    <component :is="icons[key]" aria-hidden="true" />
+                    {{key==='tasks' ? '项目待办' : tabLabels[key]}}
+                    <RightOutlined aria-hidden="true" />
+                  </button>
+                </div>
+              </section>
               <section class="panel">
-                <div class="toolbar"><h2>项目档案</h2><Button type="primary" @click="editProject(project)">编辑基础信息</Button></div>
+                <div class="toolbar"><h2>项目档案</h2><Button type="primary" @click="editProject(project)"><EditOutlined aria-hidden="true" />编辑基础信息</Button></div>
                 <dl class="definition-sheet">
                   <div v-for="[key,label] in selectedFields" :key="key" class="definition-row">
                     <dt>{{label}}</dt><dd :class="{numeric:['amount','date'].includes(key)}">{{project[key] || '—'}}</dd>
@@ -263,7 +297,7 @@ onBeforeUnmount(() => { clearTimeout(timer);listController?.abort();detailContro
                 <div class="project-notes"><h3>备注</h3><p :class="{empty:!project.notes}">{{project.notes || '尚无备注。'}}</p></div>
               </section>
               <section class="panel">
-                <div class="toolbar"><h2>自定义字段</h2><Button @click="editProject(project,true)">添加自定义字段</Button></div>
+                <div class="toolbar"><h2>自定义字段</h2><Button @click="editProject(project,true)"><PlusOutlined aria-hidden="true" />添加自定义字段</Button></div>
                 <dl v-if="customFields.length" class="definition-sheet">
                   <div v-for="[key,value] in customFields" :key="key" class="definition-row"><dt><code v-text="'{{'+key+'}}'" /></dt><dd>{{value || '—'}}</dd></div>
                 </dl>

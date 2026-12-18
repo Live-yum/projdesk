@@ -265,7 +265,10 @@ async function main() {
       await chooseTab(p,'直出与归档');
       const fileInput=p.getByRole('tabpanel').locator('input[type=file]');
       const confirm=p.getByRole('tabpanel').getByRole('checkbox');
+      const blankWarning = text(p,'以下签名位置将留空：授权签名');
+      await blankWarning.waitFor();
       await fileInput.setInputFiles({ name:'synthetic-pixel.png',mimeType:'image/png',buffer:PNG });
+      await blankWarning.waitFor({state:'hidden'});
       await button(p,'生成并归档').click();
       await text(p,'请确认你有权使用选中的签名图片。').waitFor();
       await confirm.check();

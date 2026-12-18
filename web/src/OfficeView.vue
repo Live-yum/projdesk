@@ -227,6 +227,7 @@ const generating = ref(false);
 const generationError = ref('');
 const signatureConsent = ref(false);
 const files = ref(Object.create(null));
+const blankSignatures = computed(() => signatureKeys.value.filter(key => !files.value[key]));
 const inputVersion = ref(0);
 const generateProjectKey = computed(() => props.project.id + '/' + (selected.value?.id || '') + '/' + (selected.value?.revision || 0));
 function resetSignatures() {
@@ -472,6 +473,8 @@ onBeforeUnmount(() => {
           <template v-else>
             <Alert v-if="signatureKeys.length" class="office-alert" type="info" show-icon message="图片只盖入本次文件"
               description="签名图片不单独入库，不是数字证书签名或代签。未选文件的位置留空。" />
+            <Alert v-if="blankSignatures.length" class="office-alert" type="warning" show-icon
+              :message="'以下签名位置将留空：' + blankSignatures.join('、')" description="若要填写文字，请在「模板与绑定」中改为读取项目字段。" />
             <div :key="inputVersion" class="signature-fields">
               <FormItem v-for="(key, i) in signatureKeys" :key="key" :label="'位置：' + key" :html-for="'signature-file-' + i"
                 extra="只接受 PNG，最多 2 MiB。">
@@ -556,8 +559,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .office-view, .office-section { min-width: 0; }
-.office-section { padding-block: 16px 22px; border-top: 1px solid var(--line, #d5dcd9); }
-.office-section:first-of-type { padding-top: 0; border-top: 0; }
+
 .office-toolbar, .office-links, .archive-actions, .office-pagination, .office-modal-actions, .binding-actions {
   display: flex; gap: 6px 12px; align-items: center; flex-wrap: wrap;
 }

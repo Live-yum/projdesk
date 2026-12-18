@@ -79,7 +79,8 @@ async function run(){
  if(ant){
   const row=pnl.locator('.binding').first();
   const combo=row.getByRole('combobox',{name:'读取字段',exact:true});
-  await combo.click();
+  await combo.focus();
+  await combo.press('ArrowDown');
   const choices=page.locator('.ant-select-dropdown:visible .ant-select-item-option');
   await choices.nth(5).waitFor();
   visible_field_options=await choices.count();

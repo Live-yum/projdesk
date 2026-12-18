@@ -185,10 +185,12 @@ function render(){
       if(next===undefined)return;e.preventDefault();s.tab=keys[next];flash('');render();resetFocus();
     }}},tabLabels[key]);bar.append(tab);
  }
- view.replaceChildren(el('section',{cls:'hero'},el('p',{cls:'kicker'},'项目工作台'),el('h1',{},p.name),
-   el('div',{cls:'actions'},tag(statusLabels[p.status]||p.status),p.code&&el('span',{cls:'muted'},p.code)), 
-   p.party_a||p.party_b?note([p.party_a&&'甲方：'+p.party_a,p.party_b&&'乙方：'+p.party_b].filter(Boolean).join('　')):null),
-  bar,el('div',{role:'tabpanel',id:'work-panel','aria-labelledby':'tab-'+s.tab,tabindex:0},
+ const partiesLine=[['甲方',p.party_a],['乙方',p.party_b]].filter(([,value])=>value);
+ view.replaceChildren(el('section',{cls:'hero'},el('div',{cls:'project-eyebrow'},el('p',{cls:'kicker'},'项目工作台'),
+    p.code&&el('span',{cls:'project-code'},p.code)),el('div',{cls:'project-heading'},el('h1',{},p.name),tag(statusLabels[p.status]||p.status)),
+   partiesLine.length?el('dl',{cls:'project-parties'},partiesLine.map(([label,value])=>
+     el('div',{},el('dt',{},label),el('dd',{},value)))):null,bar),
+  el('div',{role:'tabpanel',id:'work-panel','aria-labelledby':'tab-'+s.tab,tabindex:0},
    ({project:showProject,items:showItems,tasks:showTasks,materials:showMaterials,templates:showTemplates,outputs:showOutputs})[s.tab](p)));
 }
 let dialogOwner=null;
@@ -205,7 +207,7 @@ function openDialog(title,fields,job,submit='保存'){
   catch(err){error.textContent=err.message;error.hidden=false;}
   finally{$('dialog-save').disabled=$('dialog-cancel').disabled=$('dialog-close').disabled=false;}
  };
- dlg.showModal();$('dialog-fields').querySelector('input,select,textarea')?.focus();
+ dlg.showModal();$('dialog-fields').scrollTop=0;$('dialog-fields').querySelector('input,select,textarea')?.focus();
 }
 $('dialog-close').onclick=$('dialog-cancel').onclick=()=>dlg.close();
 dlg.addEventListener('close',()=>{if(dialogOwner?.isConnected)dialogOwner.focus();else document.querySelector('[role=tab][aria-selected=true]')?.focus();});
@@ -213,8 +215,8 @@ dlg.addEventListener('cancel',e=>{if($('dialog-save').disabled)e.preventDefault(
 function projectPayload(p){return Object.fromEntries([...baseFields.map(([k])=>[k,p[k]??'']),['fields',p.fields||{}],['items',p.items||[]]]);}
 function showProject(p){
  return [section(el('div',{cls:'toolbar'},el('h2',{},'项目档案'),b('编辑基础信息',()=>openProject(p),'primary')),
- el('div',{cls:'readout'},baseFields.filter(([key])=>!['name','status'].includes(key)).map(([k,label])=>
-  el('div',{cls:'metric'},el('small',{},label),el('b',{},p[k]||'—'))))),
+ el('dl',{cls:'readout'},baseFields.filter(([key])=>!['name','status'].includes(key)).map(([k,label])=>
+  el('div',{cls:'metric'+(k==='notes'?' metric-wide':k==='amount'?' metric-amount':'')},el('dt',{},label),el('dd',{},p[k]||'—'))))),
  section(el('div',{cls:'toolbar'},el('h2',{},'自定义字段'),b('添加自定义字段',()=>openProject(p,true))),
  Object.keys(p.fields||{}).length?el('div',{cls:'stack'},Object.entries(p.fields).map(([k,v])=>
    el('div',{cls:'record row-head'},el('code',{},'{{'+k+'}}'),el('span',{},v||'—')))):empty('可在编辑项目时增加保修期、交付地点等字段。'))];

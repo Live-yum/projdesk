@@ -4,6 +4,7 @@ from hashlib import sha256
 from io import BytesIO
 from json import dumps, loads
 from pathlib import Path
+import re
 import sys
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
@@ -19,7 +20,11 @@ def request(path, body=None, method=None):
         return loads(raw) if req.headers.get_content_type()=="application/json" else raw
 
 assert request("/healthz")=={"ok":True}
-assert b"app.js" in request("/") and b"Promaga" in request("/app.js")
+html = request("/")
+assert b"Promaga" in html and b'vue@3.5.47;ant-design-vue@4.2.6' in html
+assets = re.findall(rb'["\'](/ui/assets/[A-Za-z0-9_-]+\.(?:js|css))["\']', html)
+assert assets and any(path.endswith(b".js") for path in assets)
+assert all(request(path.decode("ascii")) for path in assets)
 if sys.argv[1]=="create":
     project=request("/api/projects",{"name":"Container acceptance", "code":"CI-01","party_a":"Synthetic Buyer","party_b":"Synthetic Vendor"})["project"]
     encoded=b64encode(request("/api/samples/docx")).decode()

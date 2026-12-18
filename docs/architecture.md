@@ -10,6 +10,8 @@
 
 ## 实现范围
 
-单一 Python 进程服务中文静态界面和 JSON，SQLite 管项目、材料、模板及独立输出，二进制和元数据在同一数据库事务内提交。外部书签和输入字段都不当代码执行；Office 包验证后只编辑 [OOXML](https://ecma-international.org/publications-and-standards/standards/ecma-376/) 所需的 XML 部件及签名媒体关系。正则仅匹配字面 `{{字段}}`，写入作为文本或数值，不把用户输入升级为工作表公式。模板内原有普通公式保持不变。
+单一 Python 进程服务本地构建的 Vue 3 / Ant Design Vue 中文界面和 JSON。Node 仅在构建机上使用；浏览器不加载 CDN，SQLite 管项目、材料、模板及独立输出，二进制和元数据在同一数据库事务内提交。外部书签和输入字段都不当代码执行；Office 包验证后只编辑 [OOXML](https://ecma-international.org/publications-and-standards/standards/ecma-376/) 所需的 XML 部件及签名媒体关系。正则仅匹配字面 `{{字段}}`，写入作为文本或数值，不把用户输入升级为工作表公式。模板内原有普通公式保持不变。
 
 验证分为：格式/边界单测、保存到下载的实际 loopback API、可重开的第三方合成文件读回、浏览器工作流与跨平台/容器 CI。LibreOffice、Microsoft Office、WPS 的分页与布局不是同一契约；复杂真实原件需要由用户用自己的软件确认。运行时不联系 Office、NocoBase 或任何外部渲染服务。
+
+前端由锁文件构建，Python 只按受限路径提供带内容指纹的 JS/CSS；预压缩和原始文件成对交付。页面给 Ant Design Vue 的组件样式使用每个响应独立的 nonce。Ant 4.2.6 与图标包并非所有样式注入都会继承 ConfigProvider 的 nonce，因此构建仅给固定版本的样式创建点补上该值，找不到匹配点会构建失败；不改全局 DOM API，也不开放内联脚本、动态求值或外部连接。API、数据库、模板处理与成品仍是此前的 Python 路径。

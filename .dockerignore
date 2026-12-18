@@ -1,5 +1,10 @@
 **
 !promaga/
 !promaga/*.py
-!promaga/static/
-!promaga/static/**
+!web/
+!web/package.json
+!web/package-lock.json
+!web/vite.config.js
+!web/index.html
+!web/src/
+!web/src/**

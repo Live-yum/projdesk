@@ -1,4 +1,13 @@
-export const baseFields = [['name','项目名称'],['code','项目编号'],['status','状态'],['party_a','甲方'],['party_b','乙方'],['customer','客户 / 联系单位'],['order_no','订单号'],['date','项目日期'],['amount','项目金额'],['notes','备注']]
+export const projectDirections = { party_a:'对甲方', party_b:'对乙方' }
+export const startupFields = [
+  ['name','项目名称'], ['direction','项目方向'], ['party_a','甲方名称'], ['party_b','乙方名称'],
+  ['contract_no','合同号'], ['order_no','订单号'], ['order_amount','订单金额'], ['tax_rate','订单税率（%）'],
+]
+export const extraProjectFields = [
+  ['code','项目编号'], ['status','状态'], ['customer','客户 / 联系单位'],
+  ['date','项目日期'], ['amount','项目金额'], ['notes','备注'],
+]
+export const baseFields = [...startupFields, ...extraProjectFields]
 export const statusLabels = { planning:'筹备中', active:'进行中', done:'已完成', on_hold:'暂停' }
 export const parties = { party_a:'甲方', party_b:'乙方', internal:'内部' }
 export const itemType = { equipment:'设备', service:'服务' }

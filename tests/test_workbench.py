@@ -88,6 +88,120 @@ class Workbench(unittest.TestCase):
         self.assertEqual(current,409)
         return template
 
+    def test_startup_required_fields_zero_and_legacy_edits(self):
+        valid = {
+            "name": "设备更换", "direction": "party_a", "party_a": "需求方", "party_b": "交付方",
+            "contract_no": "HT-202", "order_no": "DD-101", "order_amount": "0.00", "tax_rate": "0",
+        }
+        for key, bad in [
+            ("direction", ""), ("direction", "missing"), ("party_a", ""), ("party_b", ""),
+            ("contract_no", ""), ("order_no", ""), ("order_amount", ""), ("order_amount", "-0.01"),
+            ("order_amount", "1.001"), ("order_amount", "1000000000000"), ("tax_rate", ""),
+            ("tax_rate", "-1"), ("tax_rate", "100.0001"), ("tax_rate", "2.12345"),
+        ]:
+            with self.subTest(key=key, bad=bad):
+                self.assertEqual(self.call("/api/projects", "POST", valid | {key: bad})[0], 400)
+        first = self.ok("/api/projects", "POST", valid)["project"]
+        second = self.ok("/api/projects", "POST", valid | {"direction": "party_b", "tax_rate": "100"})["project"]
+        self.assertRegex(first["code"], r"^PRJ-[A-F0-9]{12}$")
+        self.assertNotEqual(first["code"], second["code"])
+        self.assertEqual((first["order_amount"], first["tax_rate"], first["amount"]), ("0.00", "0", ""))
+        self.assertEqual(second["tax_rate"], "100")
+        pid = "/api/projects/" + first["id"]
+        edited = self.ok(pid, "PUT", {"name": "旧版页面编辑", "code": first["code"], "amount": "125.00"})["project"]
+        for key in catalog.STARTUP_FIELDS + ("party_a", "party_b", "order_no"):
+            self.assertEqual(edited[key], first[key])
+        self.assertEqual(edited["amount"], "125.00")
+        updated = self.ok(pid, "PUT", {"notes": "只改单一旧字段"})["project"]
+        self.assertEqual((updated["amount"], updated["order_no"]), ("125.00", first["order_no"]))
+        self.assertEqual(self.call(pid, "PUT", {"name": "不能清空方向", "code": first["code"], "direction": ""})[0], 400)
+        for values in [{"line_amount": "-1"}, {"line_amount": "1.001"}, {"tax_rate": "101"}, {"tax_rate": "0.00001"}]:
+            with self.subTest(values=values):
+                data = valid | {"items": [{"type": "equipment", "name": "合成设备"} | values]}
+                self.assertEqual(self.call("/api/projects", "POST", data)[0], 400)
+
+        old = self.create_project()
+        # Mimic an actual earlier JSON row without any additive keys.
+        with catalog.connect(self.db) as db:
+            raw = json.loads(db.execute("SELECT data FROM projects WHERE id=?", (old["id"],)).fetchone()[0])
+            for key in catalog.STARTUP_FIELDS:
+                del raw[key]
+            for item in raw["items"]:
+                for key in catalog.ITEM_FINANCIAL_FIELDS:
+                    del item[key]
+            db.execute("UPDATE projects SET data=? WHERE id=?", (catalog.dump(raw), old["id"]))
+        old_path = "/api/projects/" + old["id"]
+        read_old = self.ok(old_path)["project"]
+        self.assertEqual([read_old[key] for key in catalog.STARTUP_FIELDS], ["", "", "", ""])
+        self.assertEqual(read_old["items"][0]["line_amount"], "")
+        self.assertEqual((read_old["amount"], read_old["order_no"]), ("128.50", "SO-003"))
+        old_edited = self.ok(old_path, "PUT", self.data | {"direction": "", "notes": "仍可编辑的旧档"})["project"]
+        self.assertEqual(old_edited["direction"], "")
+        self.assertEqual(old_edited["items"][0]["name"], "流量计")
+
+    def test_new_and_legacy_amounts_render_independently_in_docx_and_xlsx(self):
+        body = {
+            "name": "报表合成件", "direction": "party_b", "party_a": "设备方", "party_b": "售后方",
+            "contract_no": "CT-9876", "order_no": "ORD-4567", "order_amount": "321.09", "tax_rate": "13.0125",
+            "amount": "777.77", "items": [
+                {"type": "equipment", "name": "测试设备", "quantity": "2", "unit_price": "8.70",
+                 "line_amount": "19.23", "tax_rate": "0"},
+                {"type": "service", "name": "测试服务", "quantity": "3", "unit_price": "9.10",
+                 "line_amount": "22.34", "tax_rate": "6.2"},
+            ],
+        }
+        proj = self.ok("/api/projects", "POST", body)["project"]
+        old = self.create_project()
+        tokens = ["项目方向", "甲方名称", "乙方名称", "合同号", "合同编号", "订单号", "订单金额", "订单税率", "项目金额",
+                  "equipment.1.line_amount", "equipment.1.tax_rate", "service.1.line_amount",
+                  "service.1.tax_rate", "设备总额", "服务总额", "items.2.line_amount"]
+        values = ["对乙方", "设备方", "售后方", "CT-9876", "CT-9876", "ORD-4567", "321.09", "13.0125", "777.77",
+                  "19.23", "0", "22.34", "6.2", "17.40", "27.30", "22.34"]
+        empty_old = {"项目方向", "合同号", "合同编号", "订单金额", "订单税率", "equipment.1.line_amount",
+                     "equipment.1.tax_rate", "service.1.line_amount", "service.1.tax_rate", "items.2.line_amount"}
+        for kind in ("docx", "xlsx"):
+            raw = formats.read_office(self.ok("/api/samples/" + kind), kind)
+            markers = ["{{" + x + "}}" for x in tokens]
+            main = "word/document.xml" if kind == "docx" else "xl/worksheets/sheet1.xml"
+            xml = raw[main].decode()
+            if kind == "docx":
+                rows = "".join(f"<w:p><w:r><w:t>{marker}</w:t></w:r></w:p>" for marker in markers)
+                xml = xml.replace("<w:sectPr>", rows + "<w:sectPr>")
+            else:
+                rows = "".join(f'<row r="{i}"><c r="A{i}" t="inlineStr"><is><t>{marker}</t></is></c></row>'
+                               for i, marker in enumerate(markers, 30))
+                xml = xml.replace("</sheetData>", rows + "</sheetData>")
+            raw[main] = xml.encode()
+            upload = self.ok("/api/templates", "POST", {"name": "合成费用." + kind,
+                             "data": bytes64(formats.write_office(raw))})["template"]
+            for token in tokens:
+                self.assertEqual(upload["bindings"][token]["kind"], "field", token)
+            bindings = upload["bindings"] | {"手写备注": {"kind": "blank"}, "授权签名": {"kind": "blank"}}
+            self.ok("/api/templates/" + upload["id"] + "/bindings", "PUT", {"bindings": bindings})
+            for project in (proj, old):
+                path = "/api/projects/" + project["id"] + "/generate"
+                out = self.ok(path, "POST", {"template_id": upload["id"]})["output"]
+                content = self.ok("/api/outputs/" + out["id"] + "/download")
+                self.assertEqual(hashlib.sha256(content).hexdigest(), out["sha256"])
+                output = ET.fromstring(formats.read_office(content, kind)[main])
+                self.assertNotIn("{{", "".join(output.itertext()))
+                if kind == "docx":
+                    tail = ["".join(p.itertext()) for p in output.findall(".//{*}p")][-len(tokens):]
+                    if project == proj:
+                        self.assertEqual(tail, values)
+                    else:
+                        self.assertTrue(all(tail[i] == "" for i, k in enumerate(tokens) if k in empty_old))
+                else:
+                    added = [output.find(f".//{{*}}c[@r='A{i}']") for i in range(30, 30 + len(tokens))]
+                    if project == proj:
+                        for index, (cell, expected) in enumerate(zip(added, values)):
+                            if index < 6:
+                                self.assertEqual("".join(cell.itertext()), expected)
+                            else:
+                                self.assertEqual(float(cell.find("{*}v").text), float(expected))
+                    else:
+                        self.assertTrue(all(not "".join(added[i].itertext()) for i, k in enumerate(tokens) if k in empty_old))
+
     def test_project_to_two_office_snapshots_and_restart(self):
         project=self.create_project()
         pid="/api/projects/"+project["id"]

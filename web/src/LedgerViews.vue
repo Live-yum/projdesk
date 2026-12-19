@@ -7,6 +7,7 @@ const viewFilters = new Map()
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { Button, Form, Input, Modal, Select, Table } from 'ant-design-vue'
 import { api, parties, itemType, today, encodeFile, checkedFile, projectPayload } from './shared.js'
+import { normalizeDeviceImage } from './deviceImage.js'
 
 const props = defineProps({ project: {type: Object, required: true}, tab: {type: String, required: true} })
 const emit = defineEmits(['reload-project', 'notice'])
@@ -18,7 +19,7 @@ const partyOptions = Object.entries(parties).map(([value,label]) => ({value,labe
 const taskStates = [['all','全部待办'],['open','未完成'],['done','已完成'],['overdue','已逾期'],['week','未来 7 天']].map(([value,label]) => ({value,label}))
 const cell = (title,key,mobile=false,align=undefined) => ({ title,key,dataIndex:key,align,...(mobile?{responsive:['sm']}:{} ) })
 const columnSets = {
- items: [cell('名称','name'),cell('类别','type',true),cell('数量','quantity',true,'right'),cell('单价','unit_price',true,'right'),cell('操作','action')],
+ items: [cell('名称','name'),cell('类别','type',true),cell('数量','quantity',true,'right'),cell('单价','unit_price',true,'right'),cell('明细金额','line_amount',true,'right'),cell('税率','tax_rate',true,'right'),cell('操作','action')],
  tasks: [cell('待办事项','title'),cell('办理方','party',true),cell('截止日期','due_date',true),cell('状态','status',true),cell('操作','action')],
  materials: [cell('文件名','name'),cell('分类','category',true),cell('归属','party',true),cell('操作','action')],
 }
@@ -133,9 +134,33 @@ const taskState = row => row.done?'已完成':row.due_date&&row.due_date<today()
 const taskLate = row => taskState(row)==='已逾期'
 const quantity = row => [row.quantity,row.unit].filter(Boolean).join(' ')||'—'
 const uploadFile=ref(null)
+const deviceFile=ref(null)
+const deviceInput=ref()
+const removeDeviceImage=ref(false)
+const imageFailed=ref(false)
+let active=true
+onBeforeUnmount(()=>{ active=false })
+const moneyFields=[['line_amount','明细金额'],['tax_rate','税率（%）']]
+const displayMoney = value => value === '' || value == null ? '—' : value
+const displayTax = value => value === '' || value == null ? '—' : value + '%'
+const hasImage = record => record?.type==='equipment' && /^[a-f0-9]{32}$/.test(record.image_id)
+const imageUrl = record => path.value+'/device-images/'+encodeURIComponent(record.image_id)
+function clearDeviceFile(){
+ deviceFile.value=null
+ if(deviceInput.value) deviceInput.value.value=''
+}
+function markRemoveDeviceImage(){
+ clearDeviceFile()
+ removeDeviceImage.value=true
+}
+function chooseDeviceFile(event){
+ deviceFile.value=event.target.files?.[0]||null
+ if(deviceFile.value) removeDeviceImage.value=false
+}
 const itemNames=[['name','名称（必填）'],['spec','规格 / 服务范围'],['quantity','数量'],['unit','单位'],['unit_price','单价'],['notes','备注']]
 const modal=reactive({open:false,kind:'',title:'',error:'',busy:false,record:null,rowPosition:-1})
 const form=reactive({})
+watch(()=>form.type,type=>{ if(type!=='equipment') clearDeviceFile() })
 let opener, restoreToRow=false
 const dialogTarget = computed(()=>modal.record?.name??modal.record?.title??'')
 const modalSubmit = computed(()=>modal.kind==='remove'?'确认移除':props.tab==='materials'?'上传':'保存')
@@ -149,11 +174,16 @@ function begin(kind,record,event){
  modal.rowPosition=[...tableWrap.value?.querySelectorAll('.ledger-row')||[]].indexOf(opener?.closest('.ledger-row'))
  for(const key of Object.keys(form)) delete form[key]
  uploadFile.value=null
- if(kind==='remove'){
+ clearDeviceFile()
+ removeDeviceImage.value=false
+ imageFailed.value=false
+ if(kind==='photo'){
+  modal.title='设备图片'
+ }else if(kind==='remove'){
   modal.title={items:'移除设备或服务',tasks:'移除待办',materials:'移除项目材料'}[props.tab]
  }else if(props.tab==='items'){
   modal.title=record?'编辑设备或服务':'登记设备或服务'
-  Object.assign(form,{type:record?.type||'equipment'},Object.fromEntries(itemNames.map(([k])=>[k,record?.[k]||''])))
+  Object.assign(form,{type:record?.type||'equipment'},Object.fromEntries([...itemNames,...moneyFields].map(([k])=>[k,record?.[k]??''])))
  }else if(props.tab==='tasks'){
   modal.title=record?'编辑待办':'新建待办'
   Object.assign(form,record?taskBody(record):{title:'',party:'internal',due_date:'',notes:'',done:false})
@@ -169,7 +199,7 @@ function focusDialog(selector){
 watch(()=>modal.open,async (open)=>{
  if(!open) return
  await nextTick()
- if(modal.open) focusDialog(modal.kind==='remove'?'.ledger-cancel':'.ledger-initial')
+ if(modal.open) focusDialog(modal.kind==='remove'||modal.kind==='photo'?'.ledger-cancel':'.ledger-initial')
 },{flush:'post'})
 function afterClose(){
  if(opener?.isConnected) opener.focus()
@@ -189,13 +219,15 @@ async function submit(){
  if(modal.busy || !modal.open) return
  modal.busy=true
  modal.error=''
- const tab=props.tab, record=modal.record
+ const tab=props.tab, record=modal.record, projectId=props.project.id
+ const stillCurrent=()=>active && props.project.id===projectId && props.tab===tab
  try{
   let message
   if(modal.kind==='remove'){
    if(tab==='items'){
-    await saveItem((props.project.items||[]).filter((_,i)=>i!==record.__index))
-    emit('reload-project')
+    const {project:saved}=await saveItem((props.project.items||[]).filter((_,i)=>i!==record.__index))
+    if(!stillCurrent()) return
+    emit('reload-project',saved)
     message='条目已移除。'
    }else if(tab==='tasks'){
     await api(taskPath(record)+'/remove',{expected_revision:record.revision})
@@ -211,10 +243,18 @@ async function submit(){
    if(!form.name.trim()) throw new Error('请填写名称。')
    const items=[...(props.project.items||[])]
    const next=Object.fromEntries(Object.entries(form).map(([k,v])=>[k,String(v??'').trim()]))
+   if(next.line_amount && !/^\d{1,12}(?:\.\d{1,2})?$/.test(next.line_amount))
+    throw new Error('明细金额须为非负数字，整数最多 12 位，小数最多 2 位。')
+   if(next.tax_rate && (!/^\d{1,3}(?:\.\d{1,4})?$/.test(next.tax_rate) || Number(next.tax_rate)>100))
+    throw new Error('税率须在 0–100% 之间，小数最多 4 位。')
+   if(hasImage(record)) next.image_id=next.type==='equipment'&&!removeDeviceImage.value?record.image_id:''
+   if(next.type==='equipment'&&deviceFile.value) next.image_data=await normalizeDeviceImage(deviceFile.value)
+   if(!stillCurrent() || modal.record!==record) return
    if(record) items[record.__index]=next
    else items.push(next)
-   await saveItem(items)
-   emit('reload-project')
+   const {project:saved}=await saveItem(items)
+   if(!stillCurrent()) return
+   emit('reload-project',saved)
    message='项目明细已保存。'
   }else if(tab==='tasks'){
    if(!form.title.trim()) throw new Error('请填写待办名称。')
@@ -227,9 +267,11 @@ async function submit(){
    await reload(1)
    message='材料已保存。'
   }
+  if(!stillCurrent()) return
   modal.open=false
   notice(message)
  }catch(e){
+  if(!stillCurrent()) return
   modal.error=e.message
   await nextTick()
   focusDialog('.ledger-modal-error')
@@ -274,13 +316,18 @@ async function toggle(record){
       <strong>{{ record[column.key] }}</strong>
       <p v-if="record.spec" class="ledger-meta">{{ record.spec }}</p>
       <p v-if="record.notes" class="ledger-note">{{ record.notes }}</p>
-      <p class="ledger-narrow ledger-meta" v-if="tab==='items'">{{ itemType[record.type] }} · 数量 {{ quantity(record) }} · 单价 {{ record.unit_price||'—' }}</p>
+      <template v-if="tab==='items'">
+       <p class="ledger-narrow ledger-meta">{{ itemType[record.type] }} · 数量 {{ quantity(record) }} · 单价 {{ record.unit_price||'—' }}</p>
+       <p class="ledger-narrow ledger-meta">明细金额 {{ displayMoney(record.line_amount) }} · 税率 {{ displayTax(record.tax_rate) }}</p>
+      </template>
       <p class="ledger-narrow ledger-meta" v-else-if="tab==='tasks'">{{ parties[record.party] }} · {{ record.due_date||'无截止日期' }} · <span :class="{'late-text':taskLate(record)}">{{ taskState(record) }}</span></p>
       <p class="ledger-narrow ledger-meta" v-else>{{ record.category }} · {{ parties[record.party] }}</p>
      </template>
      <template v-else-if="column.key==='type'">{{ itemType[record.type] }}</template>
      <template v-else-if="column.key==='quantity'">{{ quantity(record) }}</template>
      <template v-else-if="column.key==='unit_price'">{{ record.unit_price||'—' }}</template>
+     <template v-else-if="column.key==='line_amount'">{{ displayMoney(record.line_amount) }}</template>
+     <template v-else-if="column.key==='tax_rate'">{{ displayTax(record.tax_rate) }}</template>
      <template v-else-if="column.key==='party'">{{ parties[record.party] }}</template>
      <template v-else-if="column.key==='due_date'"><time v-if="record.due_date" :datetime="record.due_date">{{record.due_date}}</time><span v-else>—</span></template>
      <template v-else-if="column.key==='status'"><span :class="{'late-text':taskLate(record)}">{{ taskState(record) }}</span></template>
@@ -289,6 +336,7 @@ async function toggle(record){
        <Button v-if="tab==='tasks'" type="link" :disabled="Boolean(changing)" @click="toggle(record)">{{record.done?'重新打开':'标为完成'}}</Button>
        <Button v-if="tab!=='materials'" type="link" @click="begin('edit',record,$event)">编辑</Button>
        <Button v-else type="link" :href="'/api/materials/'+encodeURIComponent(record.id)+'/download'">下载</Button>
+       <Button v-if="tab==='items'&&hasImage(record)" type="link" @click="begin('photo',record,$event)">查看图片</Button>
        <Button type="link" danger class="ledger-remove" @click="begin('remove',record,$event)">移除</Button>
       </div>
      </template>
@@ -309,13 +357,37 @@ async function toggle(record){
    <p v-if="modal.kind==='remove'" class="ledger-confirm-copy">
     将移除「<strong>{{ dialogTarget }}</strong>」。<span v-if="tab==='items'">已生成文件不受影响。</span><span v-else>此操作无法撤销。</span>
    </p>
+   <div v-else-if="modal.kind==='photo'" class="device-image-preview">
+    <p>{{ dialogTarget }}</p>
+    <img v-if="!imageFailed&&hasImage(modal.record)" :src="imageUrl(modal.record)" :alt="dialogTarget+'的设备图片'" @error="imageFailed=true">
+    <p v-else role="status">图片无法读取，请在编辑中检查或重新选择。</p>
+   </div>
    <Form v-else layout="vertical" :model="form" :disabled="modal.busy" @finish="submit">
     <template v-if="tab==='items'">
-     <Form.Item label="类型"><Select v-model:value="form.type" aria-label="类型" :options="typeOptions" /></Form.Item>
+     <Form.Item label="类型" html-for="ledger-item-type"><Select id="ledger-item-type" v-model:value="form.type" aria-label="类型" :options="typeOptions" /></Form.Item>
      <Form.Item v-for="[key,label] in itemNames" :key="key" :label="label" :required="key==='name'">
       <Input.TextArea v-if="key==='notes'" v-model:value="form[key]" :aria-label="label" :maxlength="2000" :rows="2"/>
       <Input v-else :class="{'ledger-initial':key==='name'}" v-model:value="form[key]" :aria-label="label" :maxlength="160" :inputmode="key==='quantity'||key==='unit_price'?'decimal':undefined" />
      </Form.Item>
+     <div class="ledger-money-fields">
+      <Form.Item v-for="[key,label] in moneyFields" :key="key" :label="label" :html-for="'ledger-item-'+key">
+       <Input :id="'ledger-item-'+key" v-model:value="form[key]" :aria-label="label" inputmode="decimal" :maxlength="16"/>
+      </Form.Item>
+     </div>
+     <p class="ledger-meta ledger-money-help">按本条明细填写，彼此独立，不会改写项目订单金额或自动计算税额。可留空。</p>
+     <Form.Item v-if="form.type==='equipment'" label="设备图片"
+                extra="可选 PNG 或 JPEG，原图不超过 6 MiB；在本机转换后保存。">
+      <div v-if="hasImage(modal.record)&&!removeDeviceImage" class="device-image-current">
+       <img v-if="!imageFailed" :src="imageUrl(modal.record)" alt="当前设备图片" @error="imageFailed=true">
+       <span v-else>当前图片无法读取</span>
+       <Button size="small" :disabled="modal.busy" @click="markRemoveDeviceImage">移除图片</Button>
+      </div>
+      <p v-if="removeDeviceImage" class="ledger-meta">保存后移除原图片。</p>
+      <input ref="deviceInput" class="device-image-file" type="file" aria-label="设备图片文件"
+             accept=".png,.jpg,.jpeg,image/png,image/jpeg" :disabled="modal.busy" @change="chooseDeviceFile">
+      <Button v-if="deviceFile" type="link" size="small" :disabled="modal.busy" @click="clearDeviceFile">取消选择图片</Button>
+     </Form.Item>
+     <p v-else-if="hasImage(modal.record)" class="ledger-meta">改为服务后，保存时将移除原设备图片。</p>
     </template>
     <template v-else-if="tab==='tasks'">
      <Form.Item label="待办标题（必填）" required><Input class="ledger-initial" v-model:value="form.title" aria-label="待办标题（必填）" :maxlength="160"/></Form.Item>
@@ -335,8 +407,8 @@ async function toggle(record){
    </Form>
    <p v-if="modal.error" class="ledger-modal-error" role="alert" tabindex="-1">{{ modal.error }}</p>
    <template #footer>
-    <Button class="ledger-cancel" :disabled="modal.busy" @click="close">取消</Button>
-    <Button type="primary" :danger="modal.kind==='remove'" :loading="modal.busy" @click="submit">{{ modalSubmit }}</Button>
+    <Button class="ledger-cancel" :disabled="modal.busy" @click="close">{{ modal.kind==='photo'?'关闭':'取消' }}</Button>
+    <Button v-if="modal.kind!=='photo'" type="primary" :danger="modal.kind==='remove'" :loading="modal.busy" @click="submit">{{ modalSubmit }}</Button>
    </template>
   </Modal>
  </section>
@@ -354,6 +426,13 @@ async function toggle(record){
 .late-text {font-weight:600;color:#a12027;}
 .ledger-modal-error {padding:8px 10px;color:#9b171e;background:#fff2f0;border-inline-start:2px solid #c12d34;}
 .ledger-confirm-copy {overflow-wrap:anywhere;}
+.ledger-money-fields {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;}
+.ledger-money-help {margin:-12px 0 14px;}
+.device-image-current {display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-block:2px 10px;}
+.device-image-current img {display:block;max-width:96px;max-height:64px;object-fit:contain;}
+.device-image-file {max-width:100%;}
+.device-image-preview img {display:block;max-width:100%;max-height:60vh;object-fit:contain;margin-inline:auto;}
+.device-image-preview p {overflow-wrap:anywhere;}
 @media(max-width:575px){
  .ledger-narrow {display:block;}
  .ant-ledger-table :deep(.ant-table-cell){padding-inline:7px;}

@@ -51,7 +51,7 @@ async function ledger(p,name) {
   return table;
 }
 async function pick(p,scope,label,option) {
-  const field=scope.getByRole('combobox',exact(label));
+  const field=scope.getByRole('combobox',exact(label==='项目方向'?/^\*?\s*项目方向$/:label));
   await field.waitFor();
   assert(await field.evaluate(n=>!!n.closest('.ant-select')),label+' must be an Ant Select');
   await field.scrollIntoViewIfNeeded();
@@ -360,6 +360,114 @@ async function verifyBatchGeneration(p,context,base) {
 }
 
 
+async function verifyStartupAndLedger(p,context,base) {
+  await p.setViewportSize({width:390,height:844});
+  await p.locator('#new-project').click();
+  const create=p.getByRole('dialog');
+  await create.waitFor();
+  assert(!(await create.locator('#project-edit-code').isVisible()),'optional project code starts folded');
+  await create.locator('#project-edit-name').fill('合成启动资料 · 对乙方');
+  await pick(p,create,'项目方向','对乙方');
+  await create.locator('#project-edit-party_a').fill('合成甲方');
+  await create.locator('#project-edit-party_b').fill('合成乙方');
+  await create.locator('#project-edit-contract_no').fill('CONTRACT-019');
+  await create.locator('#project-edit-order_no').fill('ORDER-019');
+  await create.locator('#project-edit-order_amount').fill('0');
+  await create.locator('#project-edit-tax_rate').fill('13.25');
+  const createResponse=p.waitForResponse(r=>r.request().method()==='POST'&&r.url()===base+'/api/projects'&&r.ok());
+  await button(create,'保存').click();
+  const {project}=await (await createResponse).json();
+  assert.equal(project.direction,'party_b');
+  assert.equal(project.order_no,'ORDER-019');
+  assert.equal(project.contract_no,'CONTRACT-019');
+  assert.equal(project.order_amount,'0');
+  assert.equal(project.tax_rate,'13.25');
+  assert.equal(project.amount,'','no invented or calculated old project amount');
+  assert.match(project.code,/^PRJ-[0-9a-f]{12}$/i);
+  await create.waitFor({state:'hidden'});
+  await settleProject(p,project.name);
+  await widthFits(p);
+
+  const path='/api/projects/'+project.id;
+  const read=async()=>(await (await context.request.get(base+path)).json()).project;
+  const arm=()=>p.waitForResponse(r=>r.request().method()==='PUT'&&r.url()===base+path&&r.ok());
+  await p.setViewportSize({width:320,height:844});
+  await chooseTab(p,'设备与服务');
+  await button(p,'登记条目').click();
+  const detail=p.getByRole('dialog');
+  await detail.getByLabel('名称（必填）').fill('隔离合成设备');
+  await detail.getByLabel('数量',{exact:true}).fill('2');
+  await detail.getByLabel('单价',{exact:true}).fill('8.75');
+  await detail.getByLabel('明细金额',{exact:true}).fill('19.80');
+  await detail.getByLabel('税率（%）',{exact:true}).fill('0');
+  const jpeg=Buffer.from(await p.evaluate(()=>{
+    const c=document.createElement('canvas');c.width=50;c.height=25;
+    const ctx=c.getContext('2d');ctx.fillStyle='#228a80';ctx.fillRect(0,0,50,25);
+    ctx.fillStyle='#ddddaa';ctx.fillRect(16,5,12,14);
+    return c.toDataURL('image/jpeg',.8).split(',')[1];
+  }),'base64');
+  await detail.locator('input[type=file]').setInputFiles({name:'device-synthetic.jpg',mimeType:'image/jpeg',buffer:jpeg});
+  const insert=arm();
+  await button(detail,'保存').click();
+  const device=(await (await insert).json()).project.items[0];
+  assert.equal(device.line_amount,'19.80');
+  assert.equal(device.tax_rate,'0');
+  assert.equal(device.quantity,'2');
+  assert.equal(device.unit_price,'8.75');
+  assert.match(device.image_id,/^[a-f0-9]{32}$/);
+  assert(!Object.hasOwn(device,'image_data'),'project JSON must never contain the photo bytes');
+  await detail.waitFor({state:'hidden'});
+  const imagePath=path+'/device-images/'+device.image_id;
+  const response=await context.request.get(base+imagePath);
+  assert(response.ok(),await response.text());
+  const image=await response.body();
+  assert.equal(response.headers()['content-type'],'image/png');
+  assert.equal(image.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
+  const table=await ledger(p,'设备与服务');
+  const deviceRow=table.getByRole('row').filter({has:text(p,'隔离合成设备')});
+  await button(deviceRow,'查看图片').click();
+  const preview=p.getByRole('dialog');
+  await preview.waitFor();
+  await preview.locator('img').waitFor();
+  await p.waitForFunction(el=>el.complete && el.naturalWidth===50,await preview.locator('img').elementHandle());
+  await widthFits(p);
+  await p.keyboard.press('Escape');
+  await preview.waitFor({state:'hidden'});
+
+  await button(deviceRow,'编辑').click();
+  await detail.getByLabel('明细金额',{exact:true}).fill('21.00');
+  const edit=arm();
+  await button(detail,'保存').click();
+  const saved=(await (await edit).json()).project;
+  assert.equal(saved.items[0].line_amount,'21.00');
+  assert.equal(saved.items[0].image_id,device.image_id,'updating amounts does not change the image');
+  assert.deepEqual((await (await context.request.get(base+imagePath)).body()),image);
+  await detail.waitFor({state:'hidden'});
+
+  await button(p,'登记条目').click();
+  await pick(p,detail,'类型','服务');
+  assert.equal(await detail.locator('input[type=file]').count(),0,'services do not get a device image control');
+  await detail.getByLabel('名称（必填）').fill('隔离合成服务');
+  await detail.getByLabel('明细金额',{exact:true}).fill('20.01');
+  await detail.getByLabel('税率（%）',{exact:true}).fill('6');
+  const addService=arm();
+  await button(detail,'保存').click();
+  await addService;
+  await detail.waitFor({state:'hidden'});
+  const final=await read();
+  assert.equal(final.items[1].type,'service');
+  assert.equal(final.items[1].line_amount,'20.01');
+  assert.equal(final.items[1].tax_rate,'6');
+  assert(!final.items[1].image_id);
+  assert.equal(final.order_amount,'0','line item edits cannot overwrite the startup order amount');
+  assert.equal(final.tax_rate,'13.25');
+  await p.setViewportSize({width:1440,height:980});
+  await chooseTab(p,'基础信息');
+  await text(p,'CONTRACT-019').waitFor();
+  await widthFits(p);
+}
+
+
 async function main() {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'promaga-ui-'));
   let server, browser;
@@ -421,9 +529,16 @@ async function main() {
     await dialog.locator('#project-edit-name').fill('合成项目 · 交付工作台');
     await save();
     await dialog.locator('.ant-form-item-explain-error,.ant-alert-error').first().waitFor();
-    await dialog.locator('#project-edit-code').fill('UX-DEMO');
+    await pick(p,dialog,'项目方向','对甲方');
     await dialog.locator('#project-edit-party_a').fill('演示甲方');
     await dialog.locator('#project-edit-party_b').fill('演示乙方');
+    await dialog.locator('#project-edit-contract_no').fill('CONTRACT-DEMO');
+    await dialog.locator('#project-edit-order_no').fill('ORDER-DEMO');
+    await dialog.locator('#project-edit-order_amount').fill('2500.65');
+    await dialog.locator('#project-edit-tax_rate').fill('0');
+    await dialog.getByText('更多项目资料（选填）',{exact:true}).click();
+    await dialog.locator('#project-edit-code').fill('UX-DEMO');
+    await dialog.locator('#project-edit-amount').fill('88.12');
     await save();
     await dialog.waitFor({state:'hidden'});
     await settleProject(p,'合成项目 · 交付工作台');
@@ -748,11 +863,12 @@ async function main() {
 
     await verifyProjectSwitch(p,context,base);
     await verifyBatchGeneration(p,context,base);
+    await verifyStartupAndLedger(p,context,base);
 
     assert.deepEqual(await p.evaluate(()=>globalThis.__promagaCspViolations),[], 'unexpected Content-Security-Policy violations');
     assert.deepEqual(errors,[], 'unexpected browser errors');
     assert.deepEqual(external,[], 'attempted network traffic outside loopback app');
-    console.log('Promaga browser verified: real Ant Modal/Form/Select/Table and six tabs at 1440/390/320px, keyboard/focus, all three row delete confirmations and blocked-transport retry, input validation, empty/loading/retry, material, tasks, DOCX/XLSX per-row and across-page batch, separate consent, archive and uncertain receipts.');
+    console.log('Promaga browser verified: real Ant Modal/Form/Select/Table and six tabs at 1440/390/320px, keyboard/focus, all three row delete confirmations and blocked-transport retry, input validation, empty/loading/retry, material, tasks, DOCX/XLSX per-row and across-page batch, separate consent, archive and uncertain receipts; modern startup, separate equipment/service amounts and project-owned photos.');
   } finally {
     if(browser) await browser.close();
     if(server && server.exitCode===null && server.signalCode===null) {

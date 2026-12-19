@@ -2,7 +2,7 @@
 import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Alert, Button, ConfigProvider, Form, FormItem, Input, Modal, Select, Spin } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
-import { api, baseFields, statusLabels, tabLabels } from './shared.js'
+import { api, baseFields, extraProjectFields, projectDirections, startupFields, statusLabels, tabLabels } from './shared.js'
 import { AppstoreOutlined, InboxOutlined, CheckSquareOutlined, FolderOpenOutlined,
   FileTextOutlined, CloudDownloadOutlined, RightOutlined, LaptopOutlined,
   PlusOutlined, EditOutlined, SearchOutlined, FolderOutlined, DownOutlined } from '@ant-design/icons-vue'
@@ -42,6 +42,7 @@ const antTheme = {
 }
 const tabs = Object.entries(tabLabels)
 const stateChoices = Object.entries(statusLabels).map(([value,label]) => ({ value,label }))
+const directionChoices = Object.entries(projectDirections).map(([value,label]) => ({ value,label }))
 const filterChoices = [{value:'',label:'全部状态'}, ...stateChoices]
 const PAGE_SIZE = 20
 const project = ref(null)
@@ -59,13 +60,16 @@ const listError = ref('')
 let listController, detailController, timer
 const pages = computed(() => Math.max(1,Math.ceil(pager.total/pager.size)))
 const officeActive = computed(() => tab.value === 'templates' || tab.value === 'outputs')
-const selectedFields = computed(() => baseFields.filter(([key]) => !['name','code','status','notes'].includes(key)))
+const displayedFields = baseFields.filter(([key]) => !['name','code','status','notes'].includes(key))
+const numericProjectFields = new Set(['amount','order_amount','tax_rate','date'])
 const customFields = computed(() => Object.entries(project.value?.fields ?? {}))
 const showEditor = ref(false)
 const editing = ref(false)
 const saving = ref(false)
 const editorError = ref('')
 const formRef = ref()
+const optionalDetails = ref()
+const showOptional = ref(false)
 const draft = ref({})
 const custom = ref([])
 const focusCustom = ref(false)
@@ -147,7 +151,13 @@ function closeIndexOnEscape(event) {
   indexOpen.value = false
   indexToggle.value?.focus({preventScroll:true})
 }
-async function reloadProject() {
+async function reloadProject(saved) {
+  if (saved) {
+    // The PUT response already contains the committed project. Do not let
+    // an older edit replace a project the user is now switching to.
+    if (!detailBusy.value && saved.id === project.value?.id) project.value = saved
+    return
+  }
   if (project.value?.id) await loadProject(project.value.id,{keepTab:true})
 }
 async function changeTab(key,{focus=false}={}) {
@@ -164,6 +174,13 @@ function handleTabKeys(event,index) {
 function projectLabel(p) {
   return [p.code,statusLabels[p.status] ?? p.status].filter(Boolean).join(' · ')
 }
+function displayField(p,key) {
+  const value=p[key]
+  if (value == null || value === '') return '—'
+  if (key === 'direction') return projectDirections[value] ?? '—'
+  if (key === 'tax_rate') return String(value) + '%'
+  return value
+}
 function addField(name='', value='', focus=false) {
   const id=nextCustomId++
   custom.value.push({id,name,value})
@@ -173,7 +190,9 @@ function editProject(p,customOnly=false) {
   editorOwner = document.activeElement
   editorProjectId = p?.id ?? null
   editing.value = Boolean(p); editorError.value = ''
+  showOptional.value = Boolean(p)
   draft.value = Object.fromEntries(baseFields.map(([key]) => [key,p?.[key] ?? (key==='status'?'planning':'')]))
+  if (!draft.value.direction) draft.value.direction = undefined
   custom.value = []
   for (const [name,value] of Object.entries(p?.fields ?? {})) addField(name,value)
   if(customOnly && !custom.value.length) addField()
@@ -209,7 +228,10 @@ async function saveProject() {
       throw Error('项目仍在读取，请等当前项目切换完成后再保存。')
     }
     const items=id ? (project.value.items ?? []) : []
-    const body=Object.fromEntries(baseFields.map(([key]) => [key,String(draft.value[key] ?? '').trim()]))
+    const body=Object.fromEntries(baseFields.map(([key]) => {
+      const value = String(draft.value[key] ?? '')
+      return [key,key==='notes' ? value : value.trim()]
+    }))
     body.fields=Object.fromEntries(custom.value.map((entry,i) => [keys[i],String(entry.value ?? '')]))
     body.items=items
     const data=await api(id?'/api/projects/'+encodeURIComponent(id):'/api/projects',body,id?'PUT':'POST')
@@ -225,13 +247,36 @@ async function saveProject() {
     document.getElementById('project-editor-error')?.focus()
   } finally { saving.value=false }
 }
-const rules = {
-  name:[{required:true,whitespace:true,message:'请填写项目名称。'}],
-  code:[{required:true,whitespace:true,message:'请填写项目编号。'}],
+const startupRequired = computed(() => !editing.value || Boolean(draft.value.direction))
+function validateDecimal(test, message) {
+  return { validator: (_rule, raw) => {
+    const value=String(raw ?? '').trim()
+    return !value || test(value) ? Promise.resolve() : Promise.reject(Error(message))
+  }}
+}
+const rules = computed(() => {
+  const table={}
+  for (const [key,label] of startupFields) {
+    if (key==='name' || startupRequired.value) table[key]=[{
+      required:true, whitespace:true, message:key==='direction'?'请选择项目方向。':'请填写'+label+'。',
+    }]
+  }
+  if (editing.value) table.code=[{required:true,whitespace:true,message:'请填写项目编号。'}]
+  table.order_amount=[...(table.order_amount ?? []),validateDecimal(v => /^\d{1,12}(?:\.\d{1,2})?$/.test(v),'请输入非负订单金额，最多 12 位整数和 2 位小数。')]
+  table.tax_rate=[...(table.tax_rate ?? []),validateDecimal(v => /^\d{1,12}(?:\.\d{1,4})?$/.test(v) && Number(v)<=100,'请输入 0–100 的百分数，最多 4 位小数。')]
+  return table
+})
+async function focusInvalid(error) {
+  const key=error?.errorFields?.[0]?.name?.[0]
+  if (!key) return
+  if (extraProjectFields.some(([field]) => field===key) && optionalDetails.value) optionalDetails.value.open=true
+  await nextTick()
+  document.getElementById('project-edit-'+key)?.focus()
 }
 async function submitEditor() {
+  if (!formRef.value || saving.value) return
   try { await formRef.value.validate() }
-  catch (e) { if (e?.errorFields?.[0]?.name?.[0]) document.getElementById('project-edit-'+e.errorFields[0].name[0])?.focus(); return }
+  catch (error) { await focusInvalid(error); return }
   await saveProject()
 }
 onMounted(async () => {
@@ -321,8 +366,8 @@ onBeforeUnmount(() => { clearTimeout(timer);listController?.abort();detailContro
               <section class="panel">
                 <div class="toolbar"><h2>项目档案</h2><Button type="primary" @click="editProject(project)"><EditOutlined aria-hidden="true" />编辑基础信息</Button></div>
                 <dl class="definition-sheet">
-                  <div v-for="[key,label] in selectedFields" :key="key" class="definition-row">
-                    <dt>{{label}}</dt><dd :class="{numeric:['amount','date'].includes(key)}">{{project[key] || '—'}}</dd>
+                  <div v-for="[key,label] in displayedFields" :key="key" class="definition-row">
+                    <dt>{{key==='tax_rate'?'订单税率':label}}</dt><dd :class="{numeric:numericProjectFields.has(key)}">{{displayField(project,key)}}</dd>
                   </div>
                 </dl>
                 <div class="project-notes"><h3>备注</h3><p :class="{empty:!project.notes}">{{project.notes || '尚无备注。'}}</p></div>
@@ -347,28 +392,48 @@ onBeforeUnmount(() => { clearTimeout(timer);listController?.abort();detailContro
       :mask-closable="false" :closable="!saving" :keyboard="!saving" :focus-trigger-after-close="false"
       class="promaga-modal" @cancel="closeEditor" :after-close="restoreEditorFocus"
     >
-      <Form v-if="showEditor" ref="formRef" :model="draft" :rules="rules" layout="vertical" class="project-editor" @finish="saveProject">
-        <div class="project-edit-grid">
-          <FormItem v-for="[key,label] in baseFields" :key="key" :name="key" :label="label" :html-for="'project-edit-'+key" :class="{wide:key==='notes'}">
-            <Select v-if="key==='status'" :id="'project-edit-'+key" v-model:value="draft[key]" :options="stateChoices" />
-            <Input.TextArea v-else-if="key==='notes'" :id="'project-edit-'+key" v-model:value="draft[key]" :maxlength="2000" :auto-size="{minRows:3,maxRows:5}" />
-            <Input v-else :id="'project-edit-'+key" v-model:value="draft[key]" :type="key==='date'?'date':'text'" :inputmode="key==='amount'?'decimal':undefined" :maxlength="160" />
-          </FormItem>
-        </div>
-        <section class="project-editor-custom" aria-label="自定义字段">
-          <h3>自定义字段</h3>
-          <p class="help">名称保存后可供模板绑定使用，不可重复。</p>
-          <div v-for="(item,index) in custom" :key="item.id" class="project-custom-row">
-            <FormItem :label="'字段名 '+(index+1)" :html-for="'project-field-'+item.id">
-              <Input :id="'project-field-'+item.id" v-model:value="item.name" :maxlength="64" required />
+      <Form v-if="showEditor" ref="formRef" :model="draft" :rules="rules" layout="vertical" class="project-editor"
+        @finish="saveProject" @finish-failed="focusInvalid">
+        <section aria-labelledby="startup-form-title">
+          <h3 id="startup-form-title" class="startup-form-heading">项目启动资料</h3>
+          <p v-if="editing && !startupRequired" class="help startup-form-help">旧项目可保留已有资料；选择项目方向后需补齐启动资料。</p>
+          <div class="project-edit-grid">
+            <FormItem v-for="[key,label] in startupFields" :key="key" :name="key" :label="label" :html-for="'project-edit-'+key"
+              :extra="key==='tax_rate'?'填写 0–100，例如 13 表示 13%。':key==='order_amount'?'按订单录入，不自动计算含税金额。':undefined">
+              <Select v-if="key==='direction'" id="project-edit-direction" aria-label="项目方向" v-model:value="draft.direction"
+                :options="directionChoices" :virtual="false" placeholder="请选择方向" />
+              <Input v-else :id="'project-edit-'+key" v-model:value="draft[key]"
+                :inputmode="['order_amount','tax_rate'].includes(key)?'decimal':undefined"
+                :maxlength="['order_amount','tax_rate'].includes(key)?20:160" />
             </FormItem>
-            <FormItem :label="'字段值 '+(index+1)" :html-for="'project-field-value-'+item.id">
-              <Input :id="'project-field-value-'+item.id" v-model:value="item.value" :maxlength="2000" />
-            </FormItem>
-            <Button type="link" danger :aria-label="'移除字段 '+(index+1)" @click="custom.splice(index,1)">移除</Button>
           </div>
-          <Button @click="addField('','',true)">添加字段</Button>
         </section>
+        <details ref="optionalDetails" class="project-optional" :open="showOptional" @toggle="showOptional=$event.target.open">
+          <summary>{{editing?'更多项目资料':'更多项目资料（选填）'}}</summary>
+          <div class="project-edit-grid optional-grid">
+            <FormItem v-for="[key,label] in extraProjectFields" :key="key" :name="key" :label="label" :html-for="'project-edit-'+key"
+              :class="{wide:key==='notes'}" :extra="!editing && key==='code' ? '留空时自动生成。' : key==='amount' ? '保留原项目金额字段，与订单金额独立。' : undefined">
+              <Select v-if="key==='status'" :id="'project-edit-'+key" v-model:value="draft[key]" :options="stateChoices" />
+              <Input.TextArea v-else-if="key==='notes'" :id="'project-edit-'+key" v-model:value="draft[key]" :maxlength="3000" :auto-size="{minRows:3,maxRows:5}" />
+              <Input v-else :id="'project-edit-'+key" v-model:value="draft[key]" :type="key==='date'?'date':'text'"
+                :inputmode="key==='amount'?'decimal':undefined" :maxlength="160" />
+            </FormItem>
+          </div>
+          <section class="project-editor-custom" aria-label="自定义字段">
+            <h3>自定义字段</h3>
+            <p class="help">名称保存后可供模板绑定使用，不可重复。</p>
+            <div v-for="(item,index) in custom" :key="item.id" class="project-custom-row">
+              <FormItem :label="'字段名 '+(index+1)" :html-for="'project-field-'+item.id">
+                <Input :id="'project-field-'+item.id" v-model:value="item.name" :maxlength="64" required />
+              </FormItem>
+              <FormItem :label="'字段值 '+(index+1)" :html-for="'project-field-value-'+item.id">
+                <Input :id="'project-field-value-'+item.id" v-model:value="item.value" :maxlength="2000" />
+              </FormItem>
+              <Button type="link" danger :aria-label="'移除字段 '+(index+1)" @click="custom.splice(index,1)">移除</Button>
+            </div>
+            <Button @click="addField('','',true)">添加字段</Button>
+          </section>
+        </details>
       </Form>
       <Alert v-if="editorError" id="project-editor-error" class="editor-error" type="error" :message="editorError" show-icon role="alert" tabindex="-1" />
       <template #footer>
@@ -378,3 +443,11 @@ onBeforeUnmount(() => { clearTimeout(timer);listController?.abort();detailContro
     </Modal>
   </ConfigProvider>
 </template>
+
+<style scoped>
+.startup-form-heading { margin: 0 0 9px }
+.startup-form-help { margin: 0 0 10px }
+.project-optional { padding-block-start: 10px; border-block-start: 1px solid var(--line) }
+.project-optional > summary { cursor: pointer; color: inherit; font-weight: 600 }
+.optional-grid { padding-block-start: 12px }
+</style>

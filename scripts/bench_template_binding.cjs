@@ -82,10 +82,10 @@ async function run(){
   await combo.focus();
   await combo.press('ArrowDown');
   const choices=page.locator('.ant-select-dropdown:visible .ant-select-item-option');
-  await choices.nth(5).waitFor();
+  await choices.nth(7).waitFor();
   visible_field_options=await choices.count();
-  if(visible_field_options!==6||samples.some(x=>x.ant_selects!==pageSize*3||x.native_options!==0))
-   throw Error('Indexed Ant binding should have three compact selects per visible marker and six fields, without pre-expanding item choices.');
+  if(visible_field_options!==8||samples.some(x=>x.ant_selects!==pageSize*3||x.native_options!==0))
+   throw Error('Indexed Ant binding should have three compact selects per visible marker and eight fields, without pre-expanding item choices.');
   await page.keyboard.press('Escape');
   const first=await row.locator('code').textContent();
   const index=()=>pnl.locator('.binding').first().getByRole('spinbutton',{name:'条目序号',exact:true});

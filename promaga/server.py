@@ -15,7 +15,7 @@ from threading import BoundedSemaphore
 from urllib.parse import parse_qs, quote, urlsplit
 
 from . import catalog as c
-from . import formats, listing, office_word, office_excel, tasks
+from . import device_images, formats, listing, office_word, office_excel, tasks
 from .samples import make_sample
 
 UI_ASSET = re.compile(r"/ui/assets/([A-Za-z0-9_-]+\.(js|css))\Z")
@@ -221,8 +221,13 @@ class Service:
                 if method == "GET":
                     return listing.projects(db,query)
                 if method == "POST":
-                    project = c.project_from_input(payload)
+                    project = c.project_from_input(payload, creating=True)
+                    device_images.restrict_create(payload)
                     pid,t = c.new_id(),c.now()
+                    if project["direction"] and not payload.get("code", "").strip():
+                        db.execute("BEGIN IMMEDIATE")
+                        while db.execute("SELECT 1 FROM projects WHERE code=?", (project["code"],)).fetchone():
+                            project["code"] = c.project_code()
                     db.execute("INSERT INTO projects(id,code,data,created_at,updated_at) VALUES(?,?,?,?,?)",
                                (pid,project["code"],c.dump(project),t,t))
                     listing.update_project(db,pid,project,t,t)
@@ -232,14 +237,23 @@ class Service:
                 if len(tail) == 2 and method == "GET":
                     return {"project":project_detail(db,pid)}
                 if len(tail) == 2 and method == "PUT":
-                    project = c.project_from_input(payload)
+                    db.execute("BEGIN IMMEDIATE")
+                    prior = one(db, "SELECT * FROM projects WHERE id=?", (pid,), "找不到项目。")
+                    project = c.project_from_input(payload, existing=c.project_view(prior))
+                    photos = device_images.prepare(db,pid,payload.get("items",project["items"]),project["items"])
                     updated = c.now()
                     row = db.execute("UPDATE projects SET code=?,data=?,updated_at=? WHERE id=? RETURNING created_at",
                                      (project["code"],c.dump(project),updated,pid)).fetchone()
                     if row is None:
                         raise APIError(404,"找不到项目。")
+                    device_images.store(db,pid,photos)
                     listing.update_project(db,pid,project,row["created_at"],updated)
                     return {"project":project_detail(db,pid)}
+                if len(tail) == 4 and tail[2] == "device-images" and method == "GET":
+                    photo = device_images.read(db,pid,id_value(tail[3]))
+                    if photo is None:
+                        raise APIError(404,"找不到设备图片。")
+                    return Data(photo, "image/png")
                 if tail[2:] in (["materials"], ["outputs"]) and method == "GET":
                     one(db, "SELECT id FROM projects WHERE id=?", (pid,), "找不到项目。")
                     return (listing.materials if tail[2] == "materials" else listing.outputs)(db,pid,query)

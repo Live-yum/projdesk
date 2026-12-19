@@ -29,14 +29,14 @@ const groups = opts([
   ['project', '项目字段'], ['equipment', '设备明细'], ['service', '服务明细'], ['items', '全部明细'],
 ]);
 const rowFields = opts([
-  ['name', '名称'], ['spec', '规格'], ['quantity', '数量'], ['unit', '单位'], ['unit_price', '单价'], ['notes', '备注'],
+  ['name', '名称'], ['spec', '规格'], ['quantity', '数量'], ['unit', '单位'], ['unit_price', '单价'], ['line_amount', '明细金额'], ['tax_rate', '明细税率（%）'], ['notes', '备注'],
 ]);
 const derivedFields = [
   ['equipment_count', '设备条目数'], ['service_count', '服务条目数'], ['items_count', '全部条目数'],
   ['equipment_total', '设备金额合计'], ['service_total', '服务金额合计'], ['items_total', '全部金额合计'],
   ['equipment_summary', '设备明细摘要'], ['service_summary', '服务明细摘要'], ['items_summary', '全部明细摘要'],
 ];
-const itemSource = /^(equipment|service|items)\.([1-9]\d?|1\d\d|200)\.(name|spec|quantity|unit|unit_price|notes)$/;
+const itemSource = /^(equipment|service|items)\.([1-9]\d?|1\d\d|200)\.(name|spec|quantity|unit|unit_price|line_amount|tax_rate|notes)$/;
 const titles = [
   { title: '文件名', key: 'name', dataIndex: 'name' },
   { title: '来源', key: 'source', width: '20%' },
@@ -167,7 +167,8 @@ function replaceTemplate(template) {
   templates.value = [template, ...templates.value.filter(t => t.id !== template.id)];
 }
 function makeMarker(marker, bound) {
-  const alias = baseFields.find(([, label]) => label === marker.key)?.[0];
+  const legacyParty = marker.key === '甲方' ? 'party_a' : marker.key === '乙方' ? 'party_b' : undefined;
+  const alias = legacyParty ?? baseFields.find(([, label]) => label === marker.key)?.[0];
   const source = bound?.source || alias || '';
   const parsed = itemSource.exec(source);
   return {

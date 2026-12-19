@@ -16,12 +16,26 @@ MAX_UPLOAD = 12 << 20
 MAX_SIGNATURE = 2 << 20
 KEY = re.compile(r"[\w.\-]{1,64}\Z")
 BASE_FIELDS = ("name", "code", "status", "party_a", "party_b", "customer", "order_no", "date", "amount", "notes")
+STARTUP_FIELDS = ("direction", "contract_no", "order_amount", "tax_rate")
+DIRECTIONS = {"party_a": "对甲方", "party_b": "对乙方"}
 ITEM_FIELDS = ("type", "name", "spec", "quantity", "unit", "unit_price", "notes")
+ITEM_FINANCIAL_FIELDS = ("line_amount", "tax_rate")
+ITEM_SOURCE = re.compile(
+    r"(equipment|service|items)\.([1-9]|[1-9][0-9]|1[0-9]{2}|200)\."
+    r"(name|spec|quantity|unit|unit_price|notes|line_amount|tax_rate)"
+)
+STARTUP_LABELS = {
+    "party_a": "甲方名称", "party_b": "乙方名称", "contract_no": "合同号",
+    "order_no": "订单号", "order_amount": "订单金额", "tax_rate": "订单税率",
+}
 STATUS = {"planning": "筹备", "active": "进行中", "done": "已完成", "on_hold": "暂停"}
 ALIASES = {
     "项目名称": "name", "项目编号": "code", "项目状态": "status", "甲方": "party_a", "乙方": "party_b",
+    "甲方名称": "party_a", "乙方名称": "party_b",
     "客户": "customer", "订单号": "order_no", "项目日期": "date", "日期": "date", "金额": "amount",
-    "项目金额": "amount", "备注": "notes", "设备明细": "equipment_summary", "服务明细": "service_summary",
+    "项目金额": "amount", "备注": "notes", "项目方向": "direction",
+    "合同号": "contract_no", "合同编号": "contract_no", "订单金额": "order_amount",
+    "订单税率": "tax_rate", "税率": "tax_rate", "设备明细": "equipment_summary", "服务明细": "service_summary",
     "项目明细": "items_summary", "设备总额": "equipment_total", "服务总额": "service_total",
     "明细总额": "items_total", "设备项数": "equipment_count", "服务项数": "service_count"
 }
@@ -102,11 +116,45 @@ def decimal(raw, label, places=2):
     except InvalidOperation as exc:
         raise ValueError(f"{label}无效。") from exc
 
-def project_from_input(obj):
+def bounded_decimal(raw, label, places=2, upper=None):
+    value = decimal(raw, label, places)
+    if value:
+        number = Decimal(value)
+        if number < 0:
+            raise ValueError(f"{label}不能为负数。")
+        if upper is not None and number > upper:
+            raise ValueError(f"{label}须在 0 至 {upper} 之间。")
+    return value
+
+def project_code():
+    return "PRJ-" + new_id()[:12].upper()
+
+def project_from_input(obj, *, existing=None, creating=False):
     as_dict(obj, "项目")
-    value = {k: text(obj.get(k, ""), {"name":"项目名称","code":"项目编号"}.get(k, "项目字段"),
-                     3000 if k == "notes" else 160, k in ("name", "code"), strip=k != "notes")
-             for k in BASE_FIELDS}
+    existing = existing or {}
+    # A blank direction is valid only for historical projects. The browser
+    # explicitly submits a direction key when opening a new project.
+    direction = text(obj.get("direction", existing.get("direction", "")), "项目方向", 16)
+    startup = bool(direction or existing.get("direction") or creating and "direction" in obj)
+    if startup and direction not in DIRECTIONS:
+        raise ValueError("请选择对甲方或对乙方。")
+    value = {}
+    for key in BASE_FIELDS:
+        source = obj.get(key, existing.get(key, ""))
+        label = STARTUP_LABELS.get(key, {"name": "项目名称", "code": "项目编号"}.get(key, "项目字段"))
+        value[key] = text(source, label, 3000 if key == "notes" else 160,
+                          key == "name" or key == "code" and not (creating and startup),
+                          strip=key != "notes")
+    if not value["code"]:
+        value["code"] = project_code()
+    value["direction"] = direction
+    value["contract_no"] = text(obj.get("contract_no", existing.get("contract_no", "")), "合同号", 160)
+    value["order_amount"] = bounded_decimal(obj.get("order_amount", existing.get("order_amount", "")), "订单金额")
+    value["tax_rate"] = bounded_decimal(obj.get("tax_rate", existing.get("tax_rate", "")), "订单税率", 4, 100)
+    if startup:
+        for key, label in STARTUP_LABELS.items():
+            if not value[key]:
+                raise ValueError(f"请填写{label}。")
     value["status"] = value["status"] or "planning"
     if value["status"] not in STATUS:
         raise ValueError("请选择有效的项目状态。")
@@ -117,11 +165,11 @@ def project_from_input(obj):
         except ValueError as exc:
             raise ValueError("项目日期须为 YYYY-MM-DD。") from exc
     value["amount"] = decimal(value["amount"], "项目金额")
-    fields = as_dict(obj.get("fields", {}), "自定义字段")
+    fields = as_dict(obj.get("fields", existing.get("fields", {})), "自定义字段")
     if len(fields) > 80 or any(not KEY.fullmatch(k) for k in fields):
         raise ValueError("自定义字段最多 80 项，名称只接受文字、数字、点、下划线或短横线。")
     value["fields"] = {k: text(v, f"自定义字段 {k}", 2000, strip=False) for k, v in fields.items()}
-    items = obj.get("items", [])
+    items = obj.get("items", existing.get("items", []))
     if not isinstance(items, list) or len(items) > 200:
         raise ValueError("单项目最多 200 项设备及服务。")
     value["items"] = []
@@ -136,15 +184,22 @@ def project_from_input(obj):
         if it["quantity"] and Decimal(it["quantity"]) < 0:
             raise ValueError("数量不能为负数。")
         it["unit_price"] = decimal(it["unit_price"], "单价")
+        it["line_amount"] = bounded_decimal(item.get("line_amount", ""), "明细金额")
+        it["tax_rate"] = bounded_decimal(item.get("tax_rate", ""), "明细税率", 4, 100)
+        if "image_id" in item:
+            image_id = item["image_id"]
+            if not isinstance(image_id, str) or image_id and not ID.fullmatch(image_id):
+                raise ValueError("设备图片编号无效。")
+            it["image_id"] = image_id
         value["items"].append(it)
     return value
 
 def field_source(key):
     return bool(isinstance(key, str) and (
-        key in BASE_FIELDS
+        key in BASE_FIELDS or key in STARTUP_FIELDS
         or re.fullmatch(r"(equipment|service|items)_(count|total|summary)", key)
         or key.startswith("fields.") and KEY.fullmatch(key[7:])
-        or re.fullmatch(r"(equipment|service|items)\.([1-9]|[1-9][0-9]|1[0-9]{2}|200)\.(name|spec|quantity|unit|unit_price|notes)", key)
+        or ITEM_SOURCE.fullmatch(key)
     ))
 
 def _items(project, which):
@@ -158,9 +213,11 @@ def _money_number(v):
 def resolve_field(project, source, for_excel=True):
     if source == "status":
         return STATUS[project["status"]]
-    if source in BASE_FIELDS:
-        v = project[source]
-        return _money_number(Decimal(v)) if for_excel and source == "amount" and v else v
+    if source == "direction":
+        return DIRECTIONS.get(project.get(source), "")
+    if source in BASE_FIELDS or source in STARTUP_FIELDS:
+        v = project.get(source, "")
+        return _money_number(Decimal(v)) if for_excel and source in {"amount", "order_amount", "tax_rate"} and v else v
     if source.startswith("fields."):
         key = source[7:]
         if key not in project["fields"]:
@@ -171,8 +228,9 @@ def resolve_field(project, source, for_excel=True):
         items = _items(project, which)
         if int(row) > len(items):
             return ""
-        value = items[int(row)-1][field]
-        return _money_number(Decimal(value)) if for_excel and field in {"quantity", "unit_price"} and value else value
+        value = items[int(row)-1].get(field, "")
+        numeric = field in {"quantity", "unit_price", "line_amount", "tax_rate"}
+        return _money_number(Decimal(value)) if for_excel and numeric and value else value
     which, how = source.split("_")
     items = _items(project, which)
     if how == "count":
@@ -203,7 +261,7 @@ def connect(path):
 def initialize(path: Path):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.touch(mode=0o600, exist_ok=True)
-    from . import listing, tasks
+    from . import device_images, listing, tasks
     with connect(path) as db:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("BEGIN IMMEDIATE")
@@ -218,9 +276,15 @@ def initialize(path: Path):
                     db.execute(statement)
             listing.backfill(db)
             db.execute("PRAGMA user_version=2")
+        device_images.initialize(db)
 
 def project_view(row):
     out = json.loads(row["data"])
+    for key in STARTUP_FIELDS:
+        out.setdefault(key, "")
+    for item in out.get("items", []):
+        for key in ITEM_FINANCIAL_FIELDS:
+            item.setdefault(key, "")
     return out | {k: row[k] for k in ("id", "created_at", "updated_at")}
 
 def material_view(row):
